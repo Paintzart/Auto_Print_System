@@ -64,73 +64,29 @@ def open_illustrator_document(path: str, attempts: int = 4):
     ) from last_error
 
 
-def save_native_ai(doc, path: str) -> None:
-    """שמירה כ-.ai native (לא PDF עטוף ב-.ai) — נדרש לאיחוד merge."""
-    path = os.path.abspath(path)
-    folder = os.path.dirname(path)
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    # ניסיון COM קודם — יציב יותר למסמכים גדולים (51 artboards)
-    try:
-        opts = win32com.client.Dispatch("Illustrator.IllustratorSaveOptions")
-        opts.PDFCompatible = False
-        opts.Compressed = False
-        doc.SaveAs(path, opts)
-        if not is_pdf_disguised_as_ai(path):
-            return
-        print(f"   ⚠ save_native_ai COM: {os.path.basename(path)} still PDF — retry JSX")
-    except Exception as e:
-        print(f"   ⚠ save_native_ai COM failed: {e}")
-    safe_path = path.replace("\\", "/").replace('"', '\\"')
-    safe_name = str(doc.Name).replace("\\", "\\\\").replace('"', '\\"').replace("'", "\\'")
-    jsx = f"""
-    #target illustrator
-    (function() {{
-        var wanted = "{safe_name}";
-        var doc = null;
-        for (var i = 0; i < app.documents.length; i++) {{
-            if (app.documents[i].name === wanted) {{ doc = app.documents[i]; break; }}
-        }}
-        if (!doc) doc = app.activeDocument;
-        if (!doc) return "no_doc";
-        app.activeDocument = doc;
-        var f = new File("{safe_path}");
-        var opts = new IllustratorSaveOptions();
-        opts.pdfCompatible = false;
-        try {{ opts.compressed = true; }} catch(e) {{}}
-        try {{
-            opts.compatibility = Compatibility.ILLUSTRATOR24;
-        }} catch(e2) {{
-            try {{ opts.compatibility = Compatibility.ILLUSTRATOR17; }} catch(e3) {{}}
-        }}
-        doc.saveAs(f, opts);
-        return "ok";
-    }})();
-    """
-    app = doc.Application
-    app.DoJavaScript(jsx)
-    if is_pdf_disguised_as_ai(path):
-        print(f"   ⚠ save_native_ai: {os.path.basename(path)} still PDF — retry uncompressed")
-        jsx_retry = f"""
-        #target illustrator
-        (function() {{
-            var wanted = "{safe_name}";
-            var doc = null;
-            for (var i = 0; i < app.documents.length; i++) {{
-                if (app.documents[i].name === wanted) {{ doc = app.documents[i]; break; }}
+def save_native_ai(doc, path: str, *, app=None) -> None:
+    """Save the editable Illustrator copy without closing its document."""
+    destination = Path(path).absolute()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if app is None:
+        app = doc.Application
+    doc.Activate()
+    source = json.dumps(Path(str(doc.FullName)).as_posix())
+    app.DoJavaScript(f'''
+        (function () {{
+            var doc = app.activeDocument;
+            if (doc.fullName.fsName.toLowerCase() !== new File({source}).fsName.toLowerCase()) {{
+                throw new Error("Illustrator did not activate the document to save as AI");
             }}
-            if (!doc) doc = app.activeDocument;
-            if (!doc) return "no_doc";
-            app.activeDocument = doc;
-            var f = new File("{safe_path}");
             var opts = new IllustratorSaveOptions();
             opts.pdfCompatible = false;
             opts.compressed = false;
-            doc.saveAs(f, opts);
-            return "ok";
+            doc.saveAs(new File({json.dumps(destination.as_posix())}), opts);
         }})();
-        """
-        app.DoJavaScript(jsx_retry)
+    ''')
+    # Contemporary native AI files can also start with a PDF header.
+    if not destination.is_file() or destination.stat().st_size == 0:
+        raise RuntimeError(f"Illustrator did not save {destination.name}")
 
 
 def is_pdf_disguised_as_ai(path: str) -> bool:
@@ -3461,31 +3417,9 @@ function savePressQualityPDF(doc, path, artboardRange) {
         }
 
         if (!hasPreset(imported)) {
-            // Illustrator registers a custom preset under the joboptions basename.
-            // Import Adobe's settings under our own name to avoid localized names.
-            var settings = app.path.fsName + "/Support Files/Required/pdfsettings/settings/";
-            var source = new File(settings + "mul/settings/Press Quality.joboptions");
-            if (!source.exists) {
-                source = new File(settings + "japan/settings/Press Quality.joboptions");
-            }
-            if (!source.exists) {
-                throw new Error("Press Quality preset file is missing from Illustrator: " + settings);
-            }
-            var staging = new Folder(output.fsName + "-preset");
-            if (!staging.create()) throw new Error("Cannot stage the Press Quality preset: " + staging.fsName);
-            var alias = new File(staging.fsName + "/" + imported + ".joboptions");
-            try {
-                if (!source.copy(alias.fsName)) throw new Error("Cannot copy Press Quality preset: " + source.fsName);
-                var importDoc = app.documents.add(DocumentColorSpace.CMYK, 72, 72);
-                try {
-                    importDoc.importPDFPreset(alias, false);
-                } finally {
-                    importDoc.close(SaveOptions.DONOTSAVECHANGES);
-                }
-            } finally {
-                if (alias.exists) alias.remove();
-                staging.remove();
-            }
+            var alias = new File(output.fsName + "-preset/" + imported + ".joboptions");
+            if (!alias.exists) throw new Error("Adobe's Press Quality preset is unavailable");
+            doc.importPDFPreset(alias, false);
             if (!hasPreset(imported)) throw new Error("Illustrator did not register the imported Press Quality preset");
         }
         return saveWithPreset(imported);
@@ -3527,13 +3461,31 @@ def _publish_pdf(local_pdf: Path, destination: Path):
             print(f"   > Could not remove temporary file {publish_path}: {error}")
 
 
+def stage_press_quality_preset(app, preset_path):
+    # Copy with Python. ExtendScript File.copy can fail on the Adobe installation
+    # path even when Illustrator reports that the source file exists.
+    settings = Path(app.DoJavaScript("app.path.fsName")) / "Support Files/Required/pdfsettings/settings"
+    for locale in ("mul", "japan"):
+        source = settings / locale / "settings" / "Press Quality.joboptions"
+        if source.is_file():
+            preset_path.parent.mkdir()
+            shutil.copyfile(source, preset_path)
+            return
+
+
 @contextmanager
-def stage_pdf(path):
+def stage_pdf(path, *, illustrator=None):
     """Export locally, validate the PDF, then replace the destination atomically."""
     destination = Path(path).absolute()
     local_pdf = Path(tempfile.gettempdir()) / f"auto-print-{uuid.uuid4().hex}.pdf"
+    preset_path = Path(f"{local_pdf}-preset") / "Auto Print System Press Quality.joboptions"
     keep_local = False
     try:
+        if illustrator is not None:
+            try:
+                stage_press_quality_preset(illustrator, preset_path)
+            except OSError as error:
+                print(f"   > Could not stage Adobe's Press Quality preset: {error}")
         yield local_pdf.as_posix()
         import fitz
 
@@ -3550,16 +3502,22 @@ def stage_pdf(path):
                 f"The validated PDF is available at {local_pdf}."
             ) from error
     finally:
-        if not keep_local:
-            local_pdf.unlink(missing_ok=True)
+        try:
+            if not keep_local:
+                local_pdf.unlink(missing_ok=True)
+            if preset_path.parent.is_dir():
+                preset_path.unlink(missing_ok=True)
+                preset_path.parent.rmdir()
+        except OSError as error:
+            print(f"   > Could not remove temporary export files: {error}")
 
 
 def save_pdf(doc, path: str, *, app=None):
     """Save and close a document owned by the current Illustrator job."""
-    with stage_pdf(path) as staged_path:
-        try:
-            if app is None:
-                app = doc.Application
+    try:
+        if app is None:
+            app = doc.Application
+        with stage_pdf(path, illustrator=app) as staged_path:
             doc.Activate()
             doc_path = json.dumps(Path(str(doc.FullName)).as_posix())
             script = JSX_SAVE_PRESS_QUALITY_PDF + f'''
@@ -3572,8 +3530,16 @@ def save_pdf(doc, path: str, *, app=None):
                     return savePressQualityPDF(target, {json.dumps(staged_path)});
                 }})();
             '''
-            preset = app.DoJavaScript(script)
-        finally:
+            try:
+                preset = app.DoJavaScript(script)
+            finally:
+                doc_to_close, doc = doc, None
+                try:
+                    doc_to_close.Close(2)
+                except Exception as close_error:
+                    print(f"   > Could not close the Illustrator job document: {close_error}")
+    finally:
+        if doc is not None:
             try:
                 doc.Close(2)
             except Exception as close_error:

@@ -36,7 +36,7 @@ from illustrator_ops import (
     variable_grid_columns,
     variable_layer_and_artboard,
     save_native_ai,
-    is_pdf_disguised_as_ai,
+    save_pdf,
     VARIABLE_SIDE_BASE,
 )
 SIDE_KEYS = ["front", "back", "right_sleeve", "left_sleeve"]
@@ -316,7 +316,7 @@ def _should_outline_variable_order(order: Dict[str, Any], variable_sides: List[s
     return False
 
 
-def _save_order_editable(doc, folder: str, order_id: str) -> Optional[str]:
+def _save_order_editable(app, doc, folder: str, order_id: str) -> Optional[str]:
     if not order_id or not folder:
         return None
     safe_id = str(order_id).strip()
@@ -325,7 +325,7 @@ def _save_order_editable(doc, folder: str, order_id: str) -> Optional[str]:
     while os.path.exists(editable_path):
         editable_path = os.path.join(folder, f"{safe_id}_editable ({counter}).ai")
         counter += 1
-    save_native_ai(doc, editable_path)
+    save_native_ai(doc, editable_path, app=app)
     print(f"   > Saved editable (live text): {editable_path}")
     return editable_path
 
@@ -782,14 +782,12 @@ def process_variable_product_to_temp(
             apply_sidebar_to_open_document(app, doc.Name, order_data)
 
         order_simulation_layers(app)
-        _save_order_editable(doc, folder, order_id or "")
+        _save_order_editable(app, doc, folder, order_id or "")
         # הדמיה משתנה: שומרים טקסט חי + גופן/גודל מהתבנית (בלי outline)
 
-        out_path = os.path.join(TEMP_AI_DIR, "temp_0.ai")
-        save_native_ai(doc, out_path)
-        if is_pdf_disguised_as_ai(out_path):
-            print(f"   ⚠ temp_0.ai saved as PDF wrapper — merge may fail")
-        doc.Close(2)
+        out_path = os.path.join(TEMP_AI_DIR, "temp_0.pdf")
+        product_doc, doc = doc, None
+        save_pdf(product_doc, out_path, app=app)
         time.sleep(0.5)
         print(f"   > Saved variable product: {out_path}")
         return out_path

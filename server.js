@@ -79,7 +79,7 @@ app.post('/prepare-print', async (req, res) => {
     const thicknessModeVal = String(thickness_mode ?? thicknessMode ?? 'uniform').toLowerCase();
     const logoThicknessList = logo_thicknesses ?? logoThicknesses ?? [];
     const hasPerLocationThickness = thicknessModeVal === 'per_location';
-    const fullPrintOnlyVal = full_print_only ?? fullPrintOnly ?? false;
+    const fullPrintOnlyVal = ['true', '1', 'on'].includes(String(full_print_only ?? fullPrintOnly).trim().toLowerCase());
     console.log(`\n🌸 בקשה להכנת דפוס: הזמנה ${orderId}${fullPrintOnlyVal ? ' (קובץ הדפסה מלא בלבד)' : ''}${front2Pocket ? ' (הדפס קידמי 2Pocket – A4 לרוחב)' : ''}${hasPerLocationThickness ? ' (עובי לוגו לפי מוצר/צד)' : ''}`);
     // דיבוג: מה התקבל ב־white_print_locations
     const hasList = listFromBody != null && Array.isArray(listFromBody) && listFromBody.length > 0;
@@ -112,7 +112,7 @@ app.post('/prepare-print', async (req, res) => {
             item_quantities: hasItemQty ? itemQtyList : [],
             thickness_mode: thicknessModeVal,
             logo_thicknesses: hasPerLocationThickness && Array.isArray(logoThicknessList) ? logoThicknessList : [],
-            full_print_only: Boolean(fullPrintOnlyVal),
+            full_print_only: fullPrintOnlyVal,
         };
         if (hasList || front2Pocket || hasItemQty || hasPerLocationThickness || fullPrintOnlyVal) {
             orderPayloadPath = path.join(TEMP_DIR, `order_${orderId}_${Date.now()}_payload.json`);
@@ -125,7 +125,7 @@ app.post('/prepare-print', async (req, res) => {
         } else {
             console.log(`   > אין רשימת הדפס לבן – יורץ זיהוי אוטומטי`);
         }
-        const pythonArgs = [path.join(__dirname, 'prepare_print.py'), localFilePath, orderId, thickness];
+        const pythonArgs = [path.join(__dirname, 'prepare_print.py'), localFilePath, orderId, String(thickness ?? '2px')];
         if (orderPayloadPath) pythonArgs.push(orderPayloadPath);
         console.log(`   [דיבוג] מריץ פייתון עם ${pythonArgs.length} ארגומנטים`);
         try {

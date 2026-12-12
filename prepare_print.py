@@ -102,10 +102,57 @@ function applyNumOrderSidebar(doc, mode, targetArtboardIndex) {
 }
 '''
 # ========================================================
+JSX_FIND_SIMULATION_LAYER = r'''
+function hasSimulationArtwork(layer) {
+    if (layer.pageItems.length > 0) return true;
+    for (var i = 0; i < layer.layers.length; i++) {
+        if (hasSimulationArtwork(layer.layers[i])) return true;
+    }
+    return false;
+}
+function findSimulationLayer(container) {
+    for (var i = 0; i < container.layers.length; i++) {
+        var layer = container.layers[i];
+        if (/^\s*Simulation\s*$/i.test(layer.name) && hasSimulationArtwork(layer)) return layer;
+    }
+    for (var j = 0; j < container.layers.length; j++) {
+        var nested = findSimulationLayer(container.layers[j]);
+        if (nested) return nested;
+    }
+    return null;
+}
+function showSimulationLayer(layer) {
+    for (var parent = layer; parent.typename === "Layer"; parent = parent.parent) {
+        parent.visible = true;
+        parent.locked = false;
+    }
+}
+'''
+
+JSX_NORMALIZE_PRINT_PRODUCTS = r'''
+(function () {
+    var doc = app.activeDocument;
+    var directLayers = [];
+    for (var i = 0; i < doc.layers.length; i++) {
+        var layer = doc.layers[i];
+        if (/^\s*\d+\s*$/.test(layer.name)) return;
+        if (/^\s*(Simulation\s*$|Print_)/i.test(layer.name)) directLayers.push(layer);
+    }
+    if (!directLayers.length) return;
+    // Older editable PDFs expose the product's layers at the document root.
+    var product = doc.layers.add();
+    product.name = "1";
+    for (var j = 0; j < directLayers.length; j++) {
+        directLayers[j].locked = false;
+        directLayers[j].move(product, ElementPlacement.PLACEATEND);
+    }
+})();
+'''
+
 # יצירת קובץ סיכום הדמיות (הגרסה הסופית: Manual Grouping לשמירה על שכבות)
 JSX_CREATE_SIM_SUMMARY = r'''
 #target illustrator
-''' + JSX_SAVE_PRESS_QUALITY_PDF + JSX_APPLY_NUMORDER_HELPER + r'''
+''' + JSX_SAVE_PRESS_QUALITY_PDF + JSX_APPLY_NUMORDER_HELPER + JSX_FIND_SIMULATION_LAYER + r'''
 function createSimSummary() {
     var sourceDoc = app.activeDocument;
     var savePath = SAVE_PATH;
@@ -117,23 +164,25 @@ function createSimSummary() {
     var simLayersData = [];
     for (var i = 0; i < sourceDoc.layers.length; i++) {
         var mainLayer = sourceDoc.layers[i];
-        var prodIdx = parseInt(mainLayer.name);
-        if (!isNaN(prodIdx)) {
-            try {
-                // וידוא שהשכבה פתוחה
-                mainLayer.visible = true;
-                mainLayer.locked = false;
-                var simLayer = mainLayer.layers.getByName("Simulation");
-                simLayer.visible = true;
-                simLayer.locked = false;
-                if (simLayer.pageItems.length > 0 || simLayer.layers.length > 0) {
-                    simLayersData.push({ id: prodIdx, layer: simLayer });
-                }
-            } catch(e) {}
+        if (/^\s*\d+\s*$/.test(mainLayer.name)) {
+            var simLayer = findSimulationLayer(mainLayer);
+            if (simLayer) simLayersData.push({ id: Number(mainLayer.name), layer: simLayer });
         }
     }
     simLayersData.sort(function(a, b) { return a.id - b.id; });
-    if (simLayersData.length === 0) throw new Error("No simulation layers contain artwork");
+    if (simLayersData.length === 0) {
+        var standalone = findSimulationLayer(sourceDoc);
+        if (standalone) simLayersData.push({ id: 1, layer: standalone });
+    }
+    if (simLayersData.length === 0) {
+        if (ALLOW_FLAT_PREVIEW && sourceDoc.artboards.length === 1 && sourceDoc.pageItems.length > 0 &&
+                !/print_/i.test(sourceDoc.artboards[0].name)) {
+            applyNumOrderSidebar(sourceDoc, "side", 0);
+            return savePressQualityPDF(sourceDoc, savePath, "1");
+        }
+        throw new Error("No simulation artwork found. Use the original editable Illustrator PDF.");
+    }
+    for (var s = 0; s < simLayersData.length; s++) showSimulationLayer(simLayersData[s].layer);
     // --- מקרה 1: הדמיה אחת ---
     if (simLayersData.length === 1) {
         var tempG = manualGroup(simLayersData[0].layer);
@@ -512,7 +561,7 @@ checkDoubleCondition();
 # צביעת הגרפיקה בלבן נקי (CMYK 0,0,0,0)
 JSX_CREATE_PRINT_FROM_SCRATCH = r"""
 #target illustrator
-""" + JSX_SAVE_PRESS_QUALITY_PDF + JSX_APPLY_NUMORDER_HELPER + r"""
+""" + JSX_SAVE_PRESS_QUALITY_PDF + JSX_APPLY_NUMORDER_HELPER + JSX_FIND_SIMULATION_LAYER + r"""
 // יצירת קובץ Print מאפס עבור מוצר 1 בלבד
 function createPrintFromScratch() {
     var sourceDoc = app.activeDocument;
@@ -530,15 +579,11 @@ function createPrintFromScratch() {
             return "ERROR: Product 1 layer not found";
         }
         // מציאת שכבות ההדמיה של מוצר 1
-        var simLayer = null;
-        try {
-            simLayer = product1Layer.layers.getByName("Simulation");
-        } catch(e) {
-            return "ERROR: Simulation layer not found in Product 1";
-        }
-        if (!simLayer || (simLayer.pageItems.length === 0 && simLayer.layers.length === 0)) {
+        var simLayer = findSimulationLayer(product1Layer);
+        if (!simLayer) {
             return "ERROR: Simulation layer is empty";
         }
+        showSimulationLayer(simLayer);
         // יצירת קבוצה זמנית מהשכבה
         var tempGroup = manualGroup(simLayer);
         // גודל A4 לרוחב (landscape)
@@ -1141,6 +1186,12 @@ def run_illustrator_split(source_file_path, order_number, output_folder, order_p
     pythoncom.CoInitialize()
     print(f"Opening Master File: {os.path.basename(source_file_path)}")
     master_doc, app = open_illustrator_document(source_file_path)
+    try:
+        master_doc.Activate()
+        app.DoJavaScript(JSX_NORMALIZE_PRINT_PRODUCTS)
+    except Exception:
+        master_doc.Close(2)
+        raise
     # --- טעינת דגל הדפס קידמי 2Pocket (מהפיילוד) ---
     front_print_2pocket = False
     if order_payload_path and os.path.exists(order_payload_path):
@@ -1168,7 +1219,7 @@ def run_illustrator_split(source_file_path, order_number, output_folder, order_p
                 continue
             # הדפס משתנה: שם השכבה = שם הארטבורד (Print_Back_1 וכו')
             if re.search(r"_\d+$", sub_layer.Name):
-                target_artboard = sub_layer.Name
+                target_artboard = sub_layer.Name if prod_idx == "1" else f"P{prod_idx}_{sub_layer.Name}"
                 job_list.append({
                     "prod_idx": prod_idx,
                     "layer_name": sub_layer.Name,
@@ -1221,7 +1272,7 @@ def run_illustrator_split(source_file_path, order_number, output_folder, order_p
             try:
                 for k in range(1, master_doc.Artboards.Count + 1):
                     ab = master_doc.Artboards(k)
-                    if target_artboard.lower() in ab.Name.lower():
+                    if target_artboard.casefold() == ab.Name.strip().casefold():
                         artboard_exists = True
                         break
             except Exception as e:
@@ -1289,6 +1340,8 @@ def run_illustrator_split(source_file_path, order_number, output_folder, order_p
         try:
             shutil.copyfile(source_file_path, temp_work_path)
             work_doc, app = open_illustrator_document(temp_work_path)
+            work_doc.Activate()
+            app.DoJavaScript(JSX_NORMALIZE_PRINT_PRODUCTS)
             app.DoJavaScript(JSX_REMOVE_PRINT_SIMULATION_DETAILS)
             # צביעה ללבן: רק אם הרשימה ריקה – זיהוי אוטומטי (שחור בהדפסה + לבן בהדמיה). אם יש רשימה – צובעים רק את מה שברשימה, בלי שום בדיקה.
             try:
@@ -1335,15 +1388,15 @@ def run_illustrator_split(source_file_path, order_number, output_folder, order_p
             target_idx = -1
             for k in range(work_doc.Artboards.Count):
                 ab_name = work_doc.Artboards(k+1).Name
-                if job['artboard_target'].lower() in ab_name.lower():
+                if job['artboard_target'].casefold() == ab_name.strip().casefold():
                     target_idx = k
                     break
-            if target_idx != -1:
-                work_doc.Artboards.SetActiveArtboardIndex(target_idx)
-                for k in range(work_doc.Artboards.Count, 0, -1):
-                    if (k-1) != target_idx:
-                        try: work_doc.Artboards(k).Delete()
-                        except: pass
+            if target_idx == -1:
+                raise RuntimeError(f"Print artboard not found: {job['artboard_target']}")
+            work_doc.Artboards.SetActiveArtboardIndex(target_idx)
+            for k in range(work_doc.Artboards.Count, 0, -1):
+                if k - 1 != target_idx:
+                    work_doc.Artboards(k).Delete()
             # מצב 2Pocket: שינוי גודל הדף ל-A4 לרוחב ומרכוז התוכן
             if job.get("a4_landscape"):
                 try:
@@ -1434,7 +1487,7 @@ def run_photoshop_processing(files_list, default_contract_px, thickness_map=None
     if failures:
         raise RuntimeError("Photoshop could not prepare DTF files: " + "; ".join(failures))
 # ========================================================
-def create_simulation_summary_file(source_file_path, order_number, output_folder):
+def create_simulation_summary_file(source_file_path, order_number, output_folder, *, full_print_only=False):
     """יוצר קובץ PDF מסכם של ההדמיות + Sidebar_NumOrder עם 4 ספרות אחרונות"""
     pythoncom.CoInitialize()
     qr_paths = {}
@@ -1442,6 +1495,12 @@ def create_simulation_summary_file(source_file_path, order_number, output_folder
     final_pdf_name = f"{last_4}_print.pdf"
     final_pdf_path = os.path.join(output_folder, final_pdf_name)
     print(f">> Generating Simulation Summary: {final_pdf_name}")
+    allow_flat_preview = False
+    if full_print_only and Path(source_file_path).suffix.lower() == ".pdf":
+        import fitz
+
+        with fitz.open(source_file_path) as pdf:
+            allow_flat_preview = pdf.is_pdf and pdf.page_count == 1
 
     # Sidebar_NumOrder — מתיקיית Simulations ליד הקוד (כמו שאר ההדמיות)
     sidebar_numorder_path = os.path.join(BASE_DIR, "Simulations", "Sidebar_NumOrder.ai").replace("\\", "/")
@@ -1480,15 +1539,17 @@ def create_simulation_summary_file(source_file_path, order_number, output_folder
             .replace("ORDER_LAST4", json.dumps(last_4))
             .replace("SIDEBAR_NUMORDER_SCRIPT", json.dumps(sidebar_numorder_script))
             .replace("SIDEBAR_NUMORDER_PATH", json.dumps(sidebar_numorder_path))
+            .replace("ALLOW_FLAT_PREVIEW", json.dumps(allow_flat_preview))
         )
 
     try:
-        with stage_pdf(final_pdf_path) as save_path:
-            source_doc, app = open_illustrator_document(source_file_path)
-            try:
+        source_doc, app = open_illustrator_document(source_file_path)
+        try:
+            with stage_pdf(final_pdf_path, illustrator=app) as save_path:
                 if os.path.exists(final_pdf_path):
                     close_matching_adobe_documents(final_pdf_path, app)
-                    source_doc.Activate()
+                source_doc.Activate()
+                app.DoJavaScript(JSX_NORMALIZE_PRINT_PRODUCTS)
                 product_layers = [layer.Name.strip() for layer in source_doc.Layers if layer.Name.strip().isdigit()]
                 app.DoJavaScript(JSX_REMOVE_PRINT_SIMULATION_DETAILS)
                 if product_layers == ["1"]:
@@ -1498,61 +1559,60 @@ def create_simulation_summary_file(source_file_path, order_number, output_folder
                         source_doc.Close(2)
                         source_doc = None
                         source_doc, app = open_illustrator_document(source_file_path)
+                        source_doc.Activate()
+                        app.DoJavaScript(JSX_NORMALIZE_PRINT_PRODUCTS)
                         app.DoJavaScript(JSX_REMOVE_PRINT_SIMULATION_DETAILS)
                         preset = app.DoJavaScript(inject_numorder(JSX_CREATE_SIM_SUMMARY, save_path))
                 else:
                     preset = app.DoJavaScript(inject_numorder(JSX_CREATE_SIM_SUMMARY, save_path))
-            finally:
                 if source_doc is not None:
-                    source_doc.Close(2)
+                    document_to_close, source_doc = source_doc, None
+                    document_to_close.Close(2)
+        finally:
+            if source_doc is not None:
+                source_doc.Close(2)
         print(f"   > Created Summary: {final_pdf_name} using {preset}")
     finally:
         remove_temporary_qr_images(qr_paths)
 # 3. נקודת כניסה ראשית
 # ========================================================
-if __name__ == "__main__":
-    if len(sys.argv) < 4:
-        print("Usage: script.py <input_file> <order_id> <thickness> [order_payload_path]")
-        sys.exit()
-    input_file, order_id, thickness = sys.argv[1], sys.argv[2], sys.argv[3]
-    order_payload_path = sys.argv[4] if len(sys.argv) > 4 else None  # קובץ JSON מהשרת עם white_print_locations
-    print(f"   [דיבוג] ארגומנטים: {len(sys.argv)}, order_payload_path={'כן: ' + order_payload_path if order_payload_path else 'לא'}")
+def prepare_print(input_file, order_id, thickness="2px", order_payload_path=None):
+    payload = {}
     if order_payload_path:
-        print(f"   [דיבוג] קובץ קיים? {os.path.exists(order_payload_path)}")
-    contract_px = int(thickness.replace("px", ""))
-    thickness_mode = "uniform"
-    thickness_map = {}
-    full_print_only = False
-    if order_payload_path and os.path.exists(order_payload_path):
+        with open(order_payload_path, encoding="utf-8-sig") as f:
+            payload = json.load(f)
+    full_print = payload.get("full_print_only", payload.get("fullPrintOnly"))
+    full_print_only = str(full_print).strip().lower() in {"true", "1", "on"}
+
+    with open("config.json", encoding="utf-8-sig") as f:
+        output_base = json.load(f).get("print_folder_path") or "C:/Temp/Print"
+    os.makedirs(output_base, exist_ok=True)
+
+    if full_print_only:
+        print("Full print file only — skipping side files.")
+        create_simulation_summary_file(input_file, order_id, output_base, full_print_only=True)
+        return
+
+    contract_px = parse_thickness_value("2px" if thickness is None else str(thickness).strip() or "2px")
+    thickness_mode = str(payload.get("thickness_mode") or payload.get("thicknessMode") or "uniform").lower()
+    thickness_map = None
+    if thickness_mode == "per_location":
+        logo_thicknesses = payload.get("logo_thicknesses") or payload.get("logoThicknesses") or []
         try:
-            with open(order_payload_path, "r", encoding="utf-8") as f:
-                payload_main = json.load(f)
-            thickness_mode = (payload_main.get("thickness_mode") or payload_main.get("thicknessMode") or "uniform").lower()
-            logo_thicknesses = payload_main.get("logo_thicknesses") or payload_main.get("logoThicknesses") or []
-            full_print_only = bool(payload_main.get("full_print_only") or payload_main.get("fullPrintOnly"))
-            if thickness_mode == "per_location":
-                thickness_map = build_thickness_map(logo_thicknesses)
-                print(f"   [דיבוג] עובי לוגו לפי מיקום: {len(thickness_map)} הגדרות, ברירת מחדל {contract_px}px")
-        except Exception as e:
-            print(f"   [דיבוג] שגיאה בקריאת עובי לוגו מ-payload: {e}")
-    with open('config.json', 'r', encoding='utf-8') as f:
-        config = json.load(f)
-        output_base = config.get("print_folder_path", "C:/Temp/Print")
-    # יצירת תיקיית הבסיס אם היא לא קיימת (ללא תיקיית משנה לפי מספר הזמנה)
-    if not os.path.exists(output_base): os.makedirs(output_base)
-    generated = []
-    if not full_print_only:
-        print("Step 1: Illustrator Splitting...")
-        generated = run_illustrator_split(input_file, order_id, output_base, order_payload_path)
-    else:
-        print("Step 1: Full print file only — skipping side files.")
-    # יצירת קובץ ההדמיות המלא, כולל מספר הזמנה וברקודים
+            thickness_map = build_thickness_map(logo_thicknesses)
+        except (AttributeError, TypeError, ValueError) as error:
+            print(f"   > Invalid per-location thickness; using {contract_px}px: {error}")
+
+    print("Step 1: Illustrator Splitting...")
+    generated = run_illustrator_split(input_file, order_id, output_base, order_payload_path)
     create_simulation_summary_file(input_file, order_id, output_base)
     if generated:
         print("Step 2: Photoshop Processing...")
-        run_photoshop_processing(
-            generated,
-            contract_px,
-            thickness_map if thickness_mode == "per_location" else None,
-        )
+        run_photoshop_processing(generated, contract_px, thickness_map)
+
+
+if __name__ == "__main__":
+    if not 3 <= len(sys.argv) <= 5:
+        sys.exit("Usage: prepare_print.py <input_file> <order_id> [thickness] [order_payload_path]")
+    prepare_print(*sys.argv[1:])
     print("Done.")

@@ -17,7 +17,7 @@ from typing import Dict, Any, Optional
 # הגדרת קידוד
 sys.stdout.reconfigure(encoding='utf-8')
 # ייבוא הפונקציות הגרפיות
-from illustrator_ops import run_jsx, open_and_color_template, place_and_simulate_print, update_size_label, delete_side_assets, delete_print_layer_only, save_pdf, clean_layout, apply_simulation_details, close_all_illustrator_documents, save_native_ai, is_pdf_disguised_as_ai, VARIABLE_PRINT_COLS, VARIABLE_PRINT_GAP_MIN
+from illustrator_ops import run_jsx, open_and_color_template, place_and_simulate_print, update_size_label, delete_side_assets, delete_print_layer_only, save_pdf, clean_layout, apply_simulation_details, close_all_illustrator_documents, is_pdf_disguised_as_ai, VARIABLE_PRINT_COLS, VARIABLE_PRINT_GAP_MIN
 from illustrator_ops import JSX_SAVE_PRESS_QUALITY_PDF, JSX_SIMULATION_STACKING, stage_pdf
 from vectorizer_ops import IS_TEST_MODE, convert_to_svg
 # --- הגדרות ---
@@ -551,22 +551,10 @@ def process_single_product_to_temp(order, idx, folder, is_wholesale=False, order
         if not side_is_active(order.get('back', {})): delete_side_assets(doc, app, "Print_Back", "size_Back")
         clean_layout(app)
         apply_product_simulation_details(app, order, order_id, customer_name)
-        out_name = f"temp_{idx}.ai"
+        out_name = f"temp_{idx}.pdf"
         out_path = os.path.join(TEMP_AI_DIR, out_name)
-        save_native_ai(doc, out_path)
-        saved_as_pdf = is_pdf_disguised_as_ai(out_path)
-        doc.Close(2)
-        doc = None
-
-        # Some Illustrator versions occasionally write PDF data even though an
-        # .ai path and IllustratorSaveOptions were supplied. Never pass that
-        # mismatched extension to the merge script: Illustrator can reject it
-        # with ExtendScript Error 23. Give the file its real extension instead.
-        if saved_as_pdf:
-            pdf_path = os.path.splitext(out_path)[0] + ".pdf"
-            os.replace(out_path, pdf_path)
-            print(f"   ⚠ {out_name} contained PDF data; normalized to {os.path.basename(pdf_path)}")
-            out_path = pdf_path
+        product_doc, doc = doc, None
+        save_pdf(product_doc, out_path, app=app)
 
         print(f"   > Saved: {os.path.basename(out_path)}")
         return out_path
@@ -1030,7 +1018,7 @@ function runMerge(outputPath, files, includeSidebar) {{
             ) from last_method_error
 
         def export_merged_pdf(do_javascript, inputs, include_sidebar):
-            with stage_pdf(output_pdf) as staged_path:
+            with stage_pdf(output_pdf, illustrator=app) as staged_path:
                 return do_javascript(
                     f"{jsx_content}\nrunMerge({json.dumps(staged_path)}, {json.dumps(inputs)}, "
                     f"{json.dumps(include_sidebar)});"
