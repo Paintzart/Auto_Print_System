@@ -20,7 +20,8 @@ function saveDtfPDF(doc, savePath) {
     options.spotColors = true;
     options.alphaChannels = false;
     options.layers = false;
-    options.preserveEditing = false;
+    // Keep Spot1 as a native channel when Photoshop reopens the PDF.
+    options.preserveEditing = true;
     options.downSample = PDFResample.NONE;
     options.encoding = PDFEncoding.NONE;
     options.optimizeForWeb = false;
