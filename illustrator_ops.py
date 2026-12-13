@@ -3474,7 +3474,7 @@ def stage_press_quality_preset(app, preset_path):
 
 
 @contextmanager
-def stage_pdf(path, *, illustrator=None):
+def stage_pdf(path, *, illustrator=None, validate=None):
     """Export locally, validate the PDF, then replace the destination atomically."""
     destination = Path(path).absolute()
     local_pdf = Path(tempfile.gettempdir()) / f"auto-print-{uuid.uuid4().hex}.pdf"
@@ -3492,6 +3492,8 @@ def stage_pdf(path, *, illustrator=None):
         with fitz.open(local_pdf) as pdf:
             if not pdf.is_pdf or pdf.is_repaired or not pdf.page_count:
                 raise RuntimeError(f"Adobe produced an invalid PDF for {destination.name}")
+            if validate is not None:
+                validate(pdf)
 
         try:
             _publish_pdf(local_pdf, destination)

@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlencode
 from illustrator_ops import JSX_SAVE_PRESS_QUALITY_PDF, JSX_SIMULATION_ITEMS, open_illustrator_document, save_pdf, stage_pdf
+from photoshop_automation import JSX_SAVE_DTF_PDF, export_dtf_pdf
 # הגדרת קידוד לקונסול כדי לתמוך בעברית ונתיבים
 sys.stdout.reconfigure(encoding='utf-8')
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1087,7 +1088,9 @@ runRecolorOneLayer();
 # יצירת ספוט לבן (Spot1) בפוטושופ ושמירה חסינה
 JSX_PS_TEMPLATE = r'''
 #target photoshop
+''' + JSX_SAVE_DTF_PDF + r'''
 function main() {
+    var previousDialogs = app.displayDialogs;
     app.displayDialogs = DialogModes.NO;
     var filePath = FILE_PATH;
     var savePath = SAVE_PATH;
@@ -1127,37 +1130,14 @@ function main() {
         spotChannel.color = whiteColor;
         doc.selection.store(spotChannel);
         doc.selection.deselect();
-        var saveFile = new File(savePath);
-        var saved = false;
-        // Spot1 is required for the DTF output.
-        var lastSaveError = "unknown error";
-        for (var saveAttempt = 1; saveAttempt <= 3 && !saved; saveAttempt++) {
-            try {
-                if (saveFile.exists) saveFile.remove();
-                var opts1 = new PDFSaveOptions();
-                opts1.alphaChannels = true;
-                opts1.spotColors = true;
-                opts1.layers = true;
-                opts1.preserveEditing = true;
-                opts1.downSample = PDFResample.NONE;
-                opts1.encoding = PDFEncoding.PDFZIP;
-                doc.saveAs(saveFile, opts1, true); saved = true;
-            } catch(saveError) {
-                lastSaveError = saveError.message;
-                try { if (saveFile.exists) saveFile.remove(); } catch(_) {}
-                if (saveAttempt < 3) $.sleep(750 * saveAttempt);
-            }
-        }
-        if (!saved) {
-            doc.close(SaveOptions.DONOTSAVECHANGES);
-            writeStatus("ERROR_DTF_PDF_SAVE_AFTER_3_ATTEMPTS: " + lastSaveError);
-            return;
-        }
+        saveDtfPDF(doc, savePath);
         doc.close(SaveOptions.DONOTSAVECHANGES);
-        if (saved) { writeStatus("SUCCESS"); }
+        writeStatus("SUCCESS");
     } catch(e) {
         try { if (doc) doc.close(SaveOptions.DONOTSAVECHANGES); } catch(_) {}
         writeStatus("ERROR: " + e.message);
+    } finally {
+        app.displayDialogs = previousDialogs;
     }
 }
 function writeStatus(msg) {
@@ -1475,31 +1455,7 @@ def run_photoshop_processing(files_list, default_contract_px, thickness_map=None
             contract_px = default_contract_px
         print(f"Sending to Photoshop: {os.path.basename(source_path)} ({contract_px}px)")
         try:
-            with stage_pdf(output_path) as staged_path:
-                status_path = Path(staged_path + ".status.txt")
-                jsx_file = Path(staged_path + ".jsx")
-                jsx_code = (
-                    JSX_PS_TEMPLATE
-                    .replace("FILE_PATH", json.dumps(Path(source_path).absolute().as_posix()))
-                    .replace("SAVE_PATH", json.dumps(staged_path))
-                    .replace("STATUS_PATH", json.dumps(status_path.as_posix()))
-                    .replace("CONTRACT_PX", str(contract_px))
-                )
-                try:
-                    jsx_file.write_text(jsx_code, encoding="utf-8")
-                    ps.DoJavaScript(f'$.evalFile(new File({json.dumps(jsx_file.as_posix())}))')
-                    for _ in range(300):
-                        if status_path.is_file():
-                            break
-                        time.sleep(0.1)
-                    if not status_path.is_file():
-                        raise RuntimeError("Photoshop did not report a result within 30 seconds")
-                    status = status_path.read_text(encoding="utf-8").strip()
-                    if status != "SUCCESS":
-                        raise RuntimeError(status)
-                finally:
-                    jsx_file.unlink(missing_ok=True)
-                    status_path.unlink(missing_ok=True)
+            export_dtf_pdf(ps, JSX_PS_TEMPLATE, source_path, output_path, contract_px)
             print(f"✅ Photoshop saved: {os.path.basename(output_path)}")
         except Exception as error:
             failures.append(f"{os.path.basename(output_path)} ({error})")

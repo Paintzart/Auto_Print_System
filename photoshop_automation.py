@@ -1,14 +1,49 @@
 import os
 import json
+import re
 import time
+from pathlib import Path
+
 import pythoncom
 import win32com.client
+
+from illustrator_ops import stage_pdf
+
+
+JSX_SAVE_DTF_PDF = r'''
+function saveDtfPDF(doc, savePath) {
+    var file = new File(savePath);
+    var options = new PDFSaveOptions();
+    // Match Press Quality's PDF compatibility while preserving DTF color and transparency.
+    options.PDFCompatibility = PDFCompatibility.PDF14;
+    options.PDFStandard = PDFStandard.NONE;
+    options.spotColors = true;
+    options.alphaChannels = false;
+    options.layers = false;
+    options.preserveEditing = false;
+    options.downSample = PDFResample.NONE;
+    options.encoding = PDFEncoding.NONE;
+    options.optimizeForWeb = false;
+
+    for (var attempt = 1; ; attempt++) {
+        try {
+            if (file.exists && !file.remove()) throw new Error("Could not clear temporary PDF");
+            doc.saveAs(file, options, true, Extension.LOWERCASE);
+            return;
+        } catch (error) {
+            if (attempt === 3) throw new Error("DTF PDF save failed after 3 attempts: " + error.message);
+            $.sleep(750 * attempt);
+        }
+    }
+}
+'''
 
 # =========================================================
 # סקריפט JSX (הגרסה הסופית, עובדת)
 # =========================================================
 JSX_TEMPLATE = r'''
 #target photoshop
+''' + JSX_SAVE_DTF_PDF + r'''
 
 function writeStatus(msg) {
     var f = new File(STATUS_PATH);
@@ -43,7 +78,7 @@ function main() {
         executeAction(idOpn, desc1);
 
         var doc = app.activeDocument;
-        if (doc.width.value < 1) { writeStatus("ERROR: File empty"); return; }
+        if (doc.width.value < 1) throw new Error("File empty");
 
         // ---------------------------------------------------
         // 2. בחירה (Selection)
@@ -108,35 +143,11 @@ function main() {
         } catch(e) {}
 
         // ---------------------------------------------------
-        // 6. שמירה ודריסה (Press Quality)
+        // 6. שמירת קובץ DTF ל-RIP
         // ---------------------------------------------------
-        var saveFile = new File(savePath);
-        
-        var saved = false;
-        var lastSaveError = "unknown error";
-        for (var saveAttempt = 1; saveAttempt <= 3 && !saved; saveAttempt++) {
-            try {
-                if (saveFile.exists) saveFile.remove();
-                var optsDtf = new PDFSaveOptions();
-                optsDtf.alphaChannels = true;
-                optsDtf.spotColors = true;
-                optsDtf.layers = true;
-                doc.saveAs(saveFile, optsDtf, true, Extension.LOWERCASE);
-                saved = true;
-            } catch(e) {
-                lastSaveError = e.message;
-                try { if (saveFile.exists) saveFile.remove(); } catch(_) {}
-                if (saveAttempt < 3) $.sleep(750 * saveAttempt);
-            }
-        }
-        if (!saved) {
-            // DTF output must preserve its spot channel.
-            writeStatus("ERROR_DTF_PDF_SAVE_AFTER_3_ATTEMPTS: " + lastSaveError);
-            return;
-        }
-        writeStatus("SUCCESS_SAVED_DTF_SPOT");
-
+        saveDtfPDF(doc, savePath);
         doc.close(SaveOptions.DONOTSAVECHANGES);
+        writeStatus("SUCCESS");
 
     } catch(e) {
         try { if(doc) doc.close(SaveOptions.DONOTSAVECHANGES); } catch(_) {}
@@ -146,6 +157,41 @@ function main() {
 
 main();
 '''
+
+
+def _validate_white_plate(pdf):
+    # Photoshop puts the printable Spot1 color in a PDF Separation color space.
+    spot_color = re.compile(r"\[\s*/Separation\s+/Spot1(?=[\s/<\[])")
+    if not any(spot_color.search(pdf.xref_object(xref)) for xref in range(1, pdf.xref_length())):
+        raise RuntimeError("Photoshop's DTF PDF is missing the Spot1 white ink separation")
+
+
+def export_dtf_pdf(ps, template, source_path, output_path, contract_px):
+    with stage_pdf(output_path, validate=_validate_white_plate) as staged_path:
+        status_path = Path(staged_path + ".status.txt")
+        jsx_file = Path(staged_path + ".jsx")
+        jsx = (
+            template.replace("FILE_PATH", json.dumps(Path(source_path).absolute().as_posix()))
+            .replace("SAVE_PATH", json.dumps(staged_path))
+            .replace("STATUS_PATH", json.dumps(status_path.as_posix()))
+            .replace("CONTRACT_PX", str(contract_px))
+        )
+        try:
+            jsx_file.write_text(jsx, encoding="utf-8")
+            ps.DoJavaScript(f'$.evalFile(new File({json.dumps(jsx_file.as_posix())}))')
+            for _ in range(300):
+                if status_path.is_file():
+                    break
+                time.sleep(0.1)
+            if not status_path.is_file():
+                raise RuntimeError("Photoshop did not report a result within 30 seconds")
+            status = status_path.read_text(encoding="utf-8").strip()
+            if status != "SUCCESS":
+                raise RuntimeError(status)
+        finally:
+            jsx_file.unlink(missing_ok=True)
+            status_path.unlink(missing_ok=True)
+
 
 # =========================================================
 # Python Runner - הפונקציה המקושרת (run_photoshop_action)
@@ -168,6 +214,7 @@ def run_photoshop_action(files_list, contract_px=2):
 
     total_files = len(files_list)
     
+    failures = []
     for i, full_path in enumerate(files_list):
         filename = os.path.basename(full_path)
         
@@ -177,50 +224,15 @@ def run_photoshop_action(files_list, contract_px=2):
             yield (i + 1) / total_files, f"מדלג על {filename}: קובץ לא נמצא."
             continue
 
-        # הגדרת נתיבים זמניים וסטטוס
-        status_path = full_path + ".status.txt"
-        jsx_path = os.path.join(os.path.dirname(full_path), "_temp_run.jsx")
-
-        # הכנת ה-JSX
-        jsx = JSX_TEMPLATE \
-            .replace("FILE_PATH", json.dumps(full_path)) \
-            .replace("SAVE_PATH", json.dumps(full_path)) \
-            .replace("STATUS_PATH", json.dumps(status_path)) \
-            .replace("CONTRACT_PX", str(contract_px))
-
-        try:
-            with open(jsx_path, "w", encoding="utf-8") as f:
-                f.write(jsx)
-        except Exception as e:
-            yield (i + 1) / total_files, f"שגיאה בכתיבת JSX עבור {filename}: {e}"
-            continue
-
         yield (i + 1) / total_files, f"מעבד: {filename}..."
-
         try:
-            ps.DoJavaScript(f'$.evalFile("{jsx_path.replace("\\", "/")}")')
+            export_dtf_pdf(ps, JSX_TEMPLATE, full_path, full_path, contract_px)
         except Exception as e:
-            yield (i + 1) / total_files, f"שגיאת הרצה PS עבור {filename}: {e}"
-            pass 
+            failures.append(f"{filename} ({e})")
+            yield (i + 1) / total_files, f"שגיאה בעיבוד {filename}: {e}"
+        else:
+            yield (i + 1) / total_files, f"סיים {filename}: [SUCCESS_SAVED_DTF_SPOT]"
 
-        # המתנה לקובץ סטטוס
-        result = "TIMEOUT"
-        for _ in range(100):
-            if os.path.exists(status_path):
-                try:
-                    with open(status_path, "r", encoding="utf-8") as s:
-                        result = s.read().strip()
-                    time.sleep(0.1)
-                    os.remove(status_path)
-                    break
-                except:
-                    time.sleep(0.1)
-            time.sleep(0.2)
-
-        # עדכון סופי של הקובץ הנוכחי
-        yield (i + 1) / total_files, f"סיים {filename}: [{result}]"
-        
-        try: os.remove(jsx_path)
-        except: pass
-
+    if failures:
+        raise RuntimeError("Photoshop could not prepare DTF files: " + "; ".join(failures))
     yield "DONE", "תהליך פוטושופ הושלם."
