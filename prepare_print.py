@@ -11,7 +11,14 @@ import tempfile
 import uuid
 from pathlib import Path
 from urllib.parse import urlencode
-from illustrator_ops import JSX_SAVE_PRESS_QUALITY_PDF, JSX_SIMULATION_ITEMS, open_illustrator_document, save_pdf, stage_pdf
+from illustrator_ops import (
+    JSX_SAVE_PRESS_QUALITY_PDF,
+    JSX_SIMULATION_ITEMS,
+    StagedPDFMissingError,
+    open_illustrator_document,
+    save_pdf,
+    stage_pdf,
+)
 from photoshop_automation import JSX_SAVE_DTF_PDF, export_dtf_pdf
 # הגדרת קידוד לקונסול כדי לתמוך בעברית ונתיבים
 sys.stdout.reconfigure(encoding='utf-8')
@@ -82,7 +89,10 @@ def remove_temporary_qr_images(paths):
 JSX_SAVE_SUMMARY_PDF = r'''
 function saveSummaryPDF(doc, path, mode, targetArtboardIndex) {
     var artboardRange = (typeof targetArtboardIndex === "number") ? String(targetArtboardIndex + 1) : null;
-    if (!INCLUDE_NUMORDER_SIDEBAR) return savePressQualityPDF(doc, path, artboardRange);
+    if (!INCLUDE_NUMORDER_SIDEBAR) {
+        doc.activate();
+        return savePressQualityPDF(doc, path, artboardRange);
+    }
 
     try {
         $.global.targetMasterDoc = doc;
@@ -99,6 +109,7 @@ function saveSummaryPDF(doc, path, mode, targetArtboardIndex) {
         $.writeln("Applying NumOrder sidebar (" + mode + ")...");
         $.evalFile(f);
         if (!$.global.numOrderSidebarApplied) throw new Error("NumOrder sidebar did not finish");
+        doc.activate();
         return savePressQualityPDF(doc, path, artboardRange);
     } catch (e) {
         return "NUMORDER_RETRY: " + e;
@@ -1535,8 +1546,12 @@ def create_simulation_summary_file(source_file_path, order_number, output_folder
                 app.DoJavaScript(cleanup_script)
                 if product_layers == ["1"]:
                     preset = app.DoJavaScript(inject_numorder(JSX_CREATE_PRINT_FROM_SCRATCH, save_path, include_numorder))
-                    if str(preset).startswith("ERROR:"):
-                        print(f"   > Could not lay out Product 1 from scratch: {preset}")
+                    result = str(preset)
+                    if not result.startswith("NUMORDER_RETRY: ") and (
+                        result.startswith("ERROR:") or not Path(save_path).is_file()
+                    ):
+                        reason = result if result.startswith("ERROR:") else "Illustrator did not create the temporary PDF"
+                        print(f"   > Retrying Product 1 on its original artboard: {reason}")
                         source_doc.Close(2)
                         source_doc = None
                         source_doc, app = open_illustrator_document(source_file_path)
@@ -1558,8 +1573,8 @@ def create_simulation_summary_file(source_file_path, order_number, output_folder
     try:
         try:
             preset = export_summary(True)
-        except _NumOrderSidebarError as error:
-            print(f"   ⚠ Order-number sidebar failed; recreating summary without it: {error}")
+        except (_NumOrderSidebarError, StagedPDFMissingError) as error:
+            print(f"   ⚠ Simulation Summary with the order-number sidebar failed; retrying without it: {error}")
             # Adding the sidebar can resize artwork before failing. Reopen the original.
             preset = export_summary(False)
         print(f"   > Created Summary: {final_pdf_name} using {preset}")
@@ -1596,7 +1611,12 @@ def prepare_print(input_file, order_id, thickness="2px", order_payload_path=None
 
     print("Step 1: Illustrator Splitting...")
     generated = run_illustrator_split(input_file, order_id, output_base, order_payload_path)
-    create_simulation_summary_file(input_file, order_id, output_base)
+    try:
+        create_simulation_summary_file(input_file, order_id, output_base)
+    except Exception as error:
+        if not generated:
+            raise
+        print(f"   ⚠ Simulation Summary failed for order {order_id}: {error}")
     if generated:
         print("Step 2: Photoshop Processing...")
         run_photoshop_processing(generated, contract_px, thickness_map)

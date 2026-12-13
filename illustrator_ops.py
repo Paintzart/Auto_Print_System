@@ -3473,6 +3473,10 @@ def stage_press_quality_preset(app, preset_path):
             return
 
 
+class StagedPDFMissingError(FileNotFoundError):
+    pass
+
+
 @contextmanager
 def stage_pdf(path, *, illustrator=None, validate=None):
     """Export locally, validate the PDF, then replace the destination atomically."""
@@ -3487,6 +3491,9 @@ def stage_pdf(path, *, illustrator=None, validate=None):
             except OSError as error:
                 print(f"   > Could not stage Adobe's Press Quality preset: {error}")
         yield local_pdf.as_posix()
+        if not local_pdf.is_file():
+            raise StagedPDFMissingError(f"Adobe did not create the temporary PDF for {destination.name}: {local_pdf}")
+
         import fitz
 
         with fitz.open(local_pdf) as pdf:
