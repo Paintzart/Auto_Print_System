@@ -78,26 +78,31 @@ def remove_temporary_qr_images(paths):
             pass
 # ========================================================
 # הוספת Sidebar_NumOrder (מספר הזמנה) לדף הראשון — כמו פרסומת
-JSX_APPLY_NUMORDER_HELPER = r'''
-function applyNumOrderSidebar(doc, mode, targetArtboardIndex) {
+JSX_SAVE_SUMMARY_PDF = r'''
+function saveSummaryPDF(doc, path, mode, targetArtboardIndex) {
+    var artboardRange = (typeof targetArtboardIndex === "number") ? String(targetArtboardIndex + 1) : null;
+    if (!INCLUDE_NUMORDER_SIDEBAR) return savePressQualityPDF(doc, path, artboardRange);
+
     try {
-        if (!doc) return;
         $.global.targetMasterDoc = doc;
         $.global.numOrderLast4 = ORDER_LAST4;
         $.global.numOrderSidebarPath = SIDEBAR_NUMORDER_PATH;
-        $.global.numOrderMode = mode || "side";
+        $.global.numOrderMode = mode;
         $.global.numOrderTargetArtboardIndex =
             (typeof targetArtboardIndex === "number") ? targetArtboardIndex : 0;
         $.global.showNumOrderSidebar = true;
+        $.global.numOrderSidebarApplied = false;
         var f = new File(SIDEBAR_NUMORDER_SCRIPT);
-        if (f.exists) {
-            $.writeln("Applying NumOrder sidebar (" + $.global.numOrderMode + ")...");
-            $.evalFile(f);
-        } else {
-            $.writeln("NumOrder script missing: " + SIDEBAR_NUMORDER_SCRIPT);
-        }
+        if (!f.exists) throw new Error("NumOrder script missing: " + f.fsName);
+
+        $.writeln("Applying NumOrder sidebar (" + mode + ")...");
+        $.evalFile(f);
+        if (!$.global.numOrderSidebarApplied) throw new Error("NumOrder sidebar did not finish");
+        return savePressQualityPDF(doc, path, artboardRange);
     } catch (e) {
-        $.writeln("NumOrder sidebar skipped: " + e);
+        return "NUMORDER_RETRY: " + e;
+    } finally {
+        $.global.targetMasterDoc = null;
     }
 }
 '''
@@ -152,7 +157,7 @@ JSX_NORMALIZE_PRINT_PRODUCTS = r'''
 # יצירת קובץ סיכום הדמיות (הגרסה הסופית: Manual Grouping לשמירה על שכבות)
 JSX_CREATE_SIM_SUMMARY = r'''
 #target illustrator
-''' + JSX_SAVE_PRESS_QUALITY_PDF + JSX_APPLY_NUMORDER_HELPER + JSX_FIND_SIMULATION_LAYER + r'''
+''' + JSX_SAVE_PRESS_QUALITY_PDF + JSX_SAVE_SUMMARY_PDF + JSX_FIND_SIMULATION_LAYER + r'''
 function createSimSummary() {
     var sourceDoc = app.activeDocument;
     var savePath = SAVE_PATH;
@@ -177,8 +182,7 @@ function createSimSummary() {
     if (simLayersData.length === 0) {
         if (ALLOW_FLAT_PREVIEW && sourceDoc.artboards.length === 1 && sourceDoc.pageItems.length > 0 &&
                 !/print_/i.test(sourceDoc.artboards[0].name)) {
-            applyNumOrderSidebar(sourceDoc, "side", 0);
-            return savePressQualityPDF(sourceDoc, savePath, "1");
+            return saveSummaryPDF(sourceDoc, savePath, "side", 0);
         }
         throw new Error("No simulation artwork found. Use the original editable Illustrator PDF.");
     }
@@ -193,8 +197,7 @@ function createSimSummary() {
                 break;
             }
         }
-        applyNumOrderSidebar(sourceDoc, "side", targetAbIdx);
-        return savePressQualityPDF(sourceDoc, savePath, (targetAbIdx + 1).toString());
+        return saveSummaryPDF(sourceDoc, savePath, "side", targetAbIdx);
     }
     // --- מקרה 2: ריבוי הדמיות ---
     var A4_W = 595.28;
@@ -248,8 +251,7 @@ function saveCombinedSimulation(targetDoc, simLayersData, isLandscape, savePath)
         }
     }
     // 3/4 בעמוד כמו קודם, אבל מספר הזמנה לימין (כמו הדמיה אחת). רק 2 → מספר למטה.
-    applyNumOrderSidebar(targetDoc, isLandscape ? "side" : "bottom");
-    return savePressQualityPDF(targetDoc, savePath);
+    return saveSummaryPDF(targetDoc, savePath, isLandscape ? "side" : "bottom");
 }
 function slotsForSimCount(count) {
     if (count === 1) return [{col: 0, row: 0, cols: 1, rows: 1}];
@@ -561,7 +563,7 @@ checkDoubleCondition();
 # צביעת הגרפיקה בלבן נקי (CMYK 0,0,0,0)
 JSX_CREATE_PRINT_FROM_SCRATCH = r"""
 #target illustrator
-""" + JSX_SAVE_PRESS_QUALITY_PDF + JSX_APPLY_NUMORDER_HELPER + JSX_FIND_SIMULATION_LAYER + r"""
+""" + JSX_SAVE_PRESS_QUALITY_PDF + JSX_SAVE_SUMMARY_PDF + JSX_FIND_SIMULATION_LAYER + r"""
 // יצירת קובץ Print מאפס עבור מוצר 1 בלבד
 function createPrintFromScratch() {
     var sourceDoc = app.activeDocument;
@@ -617,13 +619,12 @@ function createPrintFromScratch() {
             abCenterX - (newGroup.width / 2),
             abCenterY + (newGroup.height / 2)
         ];
-        applyNumOrderSidebar(newDoc, "side");
     } catch(e) {
         if (newDoc) newDoc.close(SaveOptions.DONOTSAVECHANGES);
         return "ERROR: " + e.message;
     }
     try {
-        return savePressQualityPDF(newDoc, savePath);
+        return saveSummaryPDF(newDoc, savePath, "side");
     } finally {
         newDoc.close(SaveOptions.DONOTSAVECHANGES);
     }
@@ -926,10 +927,24 @@ function recolorItems(items, color) {
 }
 checkAndRecolorAllLayers();
 """
-JSX_REMOVE_PRINT_SIMULATION_DETAILS = r"""
+JSX_CLEAN_PRINT_SIMULATION_DETAILS = r"""
 #target illustrator
 """ + JSX_SIMULATION_ITEMS + r"""
 (function() {
+    var keepOrderNumber = %KEEP_ORDER_NUMBER%;
+
+    function removeInformation(item, simulation) {
+        if (item && keepOrderNumber) {
+            var number = simulationItem(item, "Number_Order", "GroupItem", false) ||
+                         simulationItem(item, "NumberOrder", null, false);
+            if (number) {
+                unlockSimulationItem(number);
+                number.move(simulation, ElementPlacement.PLACEATBEGINNING);
+            }
+        }
+        removeSimulationItem(item);
+    }
+
     function cleanSimulationLayers(container) {
         for (var i = container.layers.length - 1; i >= 0; i--) {
             var layer = container.layers[i];
@@ -939,19 +954,23 @@ JSX_REMOVE_PRINT_SIMULATION_DETAILS = r"""
             }
             removeSimulationItem(simulationItem(layer, "Customer_Name", "TextFrame", true));
             removeSimulationItem(simulationItem(layer, "Line", null, true));
-            removeSimulationItem(simulationItem(layer, "Number_Order", "GroupItem", true));
-            // Older templates keep the number as a standalone text frame.
-            removeSimulationItem(simulationItem(layer, "NumberOrder", "TextFrame", false));
-            removeSimulationItem(simulationItem(layer, "information", "GroupItem", true));
+            if (!keepOrderNumber) {
+                removeSimulationItem(simulationItem(layer, "Number_Order", "GroupItem", true));
+                // Older templates keep the number as a standalone text frame.
+                removeSimulationItem(simulationItem(layer, "NumberOrder", "TextFrame", false));
+            }
+            removeInformation(simulationItem(layer, "information", "GroupItem", true), layer);
             for (var j = layer.layers.length - 1; j >= 0; j--) {
                 var child = layer.layers[j];
-                if (child.name === "information") removeSimulationItem(child);
+                if (child.name === "information") removeInformation(child, layer);
             }
         }
     }
     cleanSimulationLayers(app.activeDocument);
 })();
 """
+JSX_REMOVE_PRINT_SIMULATION_DETAILS = JSX_CLEAN_PRINT_SIMULATION_DETAILS.replace("%KEEP_ORDER_NUMBER%", "false")
+JSX_KEEP_PRINT_ORDER_NUMBER = JSX_CLEAN_PRINT_SIMULATION_DETAILS.replace("%KEEP_ORDER_NUMBER%", "true")
 # שינוי הארטבורד ל-A4 לרוחב ומרכוז התוכן (למצב 2Pocket)
 JSX_RESIZE_ARTBOARD_A4_LANDSCAPE = r"""
 #target illustrator
@@ -1487,6 +1506,10 @@ def run_photoshop_processing(files_list, default_contract_px, thickness_map=None
     if failures:
         raise RuntimeError("Photoshop could not prepare DTF files: " + "; ".join(failures))
 # ========================================================
+class _NumOrderSidebarError(RuntimeError):
+    pass
+
+
 def create_simulation_summary_file(source_file_path, order_number, output_folder, *, full_print_only=False):
     """יוצר קובץ PDF מסכם של ההדמיות + Sidebar_NumOrder עם 4 ספרות אחרונות"""
     pythoncom.CoInitialize()
@@ -1532,17 +1555,19 @@ def create_simulation_summary_file(source_file_path, order_number, output_folder
     except Exception as e:
         print(f"   ⚠ Could not update current_job.json for NumOrder: {e}")
 
-    def inject_numorder(script, save_path):
+    def inject_numorder(script, save_path, include_numorder):
         return (
             script
             .replace("SAVE_PATH", json.dumps(save_path))
+            .replace("INCLUDE_NUMORDER_SIDEBAR", json.dumps(include_numorder))
             .replace("ORDER_LAST4", json.dumps(last_4))
             .replace("SIDEBAR_NUMORDER_SCRIPT", json.dumps(sidebar_numorder_script))
             .replace("SIDEBAR_NUMORDER_PATH", json.dumps(sidebar_numorder_path))
             .replace("ALLOW_FLAT_PREVIEW", json.dumps(allow_flat_preview))
         )
 
-    try:
+    def export_summary(include_numorder):
+        cleanup_script = JSX_REMOVE_PRINT_SIMULATION_DETAILS if include_numorder else JSX_KEEP_PRINT_ORDER_NUMBER
         source_doc, app = open_illustrator_document(source_file_path)
         try:
             with stage_pdf(final_pdf_path, illustrator=app) as save_path:
@@ -1551,9 +1576,9 @@ def create_simulation_summary_file(source_file_path, order_number, output_folder
                 source_doc.Activate()
                 app.DoJavaScript(JSX_NORMALIZE_PRINT_PRODUCTS)
                 product_layers = [layer.Name.strip() for layer in source_doc.Layers if layer.Name.strip().isdigit()]
-                app.DoJavaScript(JSX_REMOVE_PRINT_SIMULATION_DETAILS)
+                app.DoJavaScript(cleanup_script)
                 if product_layers == ["1"]:
-                    preset = app.DoJavaScript(inject_numorder(JSX_CREATE_PRINT_FROM_SCRATCH, save_path))
+                    preset = app.DoJavaScript(inject_numorder(JSX_CREATE_PRINT_FROM_SCRATCH, save_path, include_numorder))
                     if str(preset).startswith("ERROR:"):
                         print(f"   > Could not lay out Product 1 from scratch: {preset}")
                         source_doc.Close(2)
@@ -1561,16 +1586,26 @@ def create_simulation_summary_file(source_file_path, order_number, output_folder
                         source_doc, app = open_illustrator_document(source_file_path)
                         source_doc.Activate()
                         app.DoJavaScript(JSX_NORMALIZE_PRINT_PRODUCTS)
-                        app.DoJavaScript(JSX_REMOVE_PRINT_SIMULATION_DETAILS)
-                        preset = app.DoJavaScript(inject_numorder(JSX_CREATE_SIM_SUMMARY, save_path))
+                        app.DoJavaScript(cleanup_script)
+                        preset = app.DoJavaScript(inject_numorder(JSX_CREATE_SIM_SUMMARY, save_path, include_numorder))
                 else:
-                    preset = app.DoJavaScript(inject_numorder(JSX_CREATE_SIM_SUMMARY, save_path))
-                if source_doc is not None:
-                    document_to_close, source_doc = source_doc, None
-                    document_to_close.Close(2)
+                    preset = app.DoJavaScript(inject_numorder(JSX_CREATE_SIM_SUMMARY, save_path, include_numorder))
+                document_to_close, source_doc = source_doc, None
+                document_to_close.Close(2)
+                if isinstance(preset, str) and preset.startswith("NUMORDER_RETRY: "):
+                    raise _NumOrderSidebarError(preset.removeprefix("NUMORDER_RETRY: "))
         finally:
             if source_doc is not None:
                 source_doc.Close(2)
+        return preset
+
+    try:
+        try:
+            preset = export_summary(True)
+        except _NumOrderSidebarError as error:
+            print(f"   ⚠ Order-number sidebar failed; recreating summary without it: {error}")
+            # Adding the sidebar can resize artwork before failing. Reopen the original.
+            preset = export_summary(False)
         print(f"   > Created Summary: {final_pdf_name} using {preset}")
     finally:
         remove_temporary_qr_images(qr_paths)

@@ -127,25 +127,17 @@ function normalizeLast4(digits) {
 function setNumDigitsSide(container, digits) {
     var d = normalizeLast4(digits);
     for (var i = 1; i <= 4; i++) {
-        var tf = findTextFrameByName(container, "NUM" + i);
-        if (tf) {
-            try { tf.contents = d.charAt(i - 1); } catch (e) {}
-        } else {
-            $.writeln("NUM" + i + " not found in sidebar");
-        }
+        var name = "NUM" + i;
+        var tf = findTextFrameByName(container, name);
+        if (!tf) throw new Error(name + " not found in sidebar");
+        tf.contents = d.charAt(i - 1);
     }
-    return d;
 }
 
 function setNumWhole(container, digits) {
-    var d = normalizeLast4(digits);
     var tf = findTextFrameByName(container, "NUM");
-    if (tf) {
-        try { tf.contents = d; } catch (e) {}
-    } else {
-        $.writeln("NUM not found in sidebar2");
-    }
-    return d;
+    if (!tf) throw new Error("NUM not found in sidebar2");
+    tf.contents = normalizeLast4(digits);
 }
 
 function docHasNumOrderSidebar(doc) {
@@ -352,8 +344,7 @@ function mainNumOrder() {
         last4 = String(job.order_last4);
     }
     if (!last4) {
-        $.writeln("ERROR: No order_last4 provided");
-        return;
+        throw new Error("No order_last4 provided");
     }
 
     var sidebarPath = "";
@@ -363,8 +354,7 @@ function mainNumOrder() {
         sidebarPath = String(job.sidebar_numorder_path);
     }
     if (!sidebarPath) {
-        $.writeln("ERROR: No Sidebar_NumOrder path");
-        return;
+        throw new Error("No Sidebar_NumOrder path");
     }
 
     var mode = "side";
@@ -377,8 +367,7 @@ function mainNumOrder() {
     $.writeln("NumOrder mode: " + mode);
 
     if (app.documents.length === 0) {
-        $.writeln("ERROR: No documents open");
-        return;
+        throw new Error("No documents open");
     }
 
     var pdfDoc = null;
@@ -392,7 +381,7 @@ function mainNumOrder() {
 
     if (docHasNumOrderSidebar(pdfDoc)) {
         $.writeln("Sidebar_NumOrder_Layer already exists — skip NumOrder.");
-        return;
+        return true;
     }
 
     var targetAbIndex = 0;
@@ -405,22 +394,15 @@ function mainNumOrder() {
     try { pdfDoc.artboards.setActiveArtboardIndex(targetAbIndex); } catch (eTargetAb) {}
     var abRect = pdfDoc.artboards[targetAbIndex].artboardRect;
     $.writeln("NumOrder target artboard: " + (targetAbIndex + 1));
+    var sbDoc = null;
     try {
-        $.writeln("--- Resize first page ---");
-        if (mode === "bottom") {
-            resizeFirstArtboardBottom(pdfDoc, abRect);
-        } else {
-            resizeFirstArtboardSide(pdfDoc, abRect);
-        }
-
         $.writeln("--- Open Sidebar_NumOrder ---");
         $.writeln("Path: " + sidebarPath);
         var sbFile = new File(sidebarPath);
         if (!sbFile.exists) {
-            $.writeln("ERROR: Sidebar_NumOrder.ai not found");
-            return;
+            throw new Error("Sidebar_NumOrder.ai not found: " + sidebarPath);
         }
-        var sbDoc = app.open(sbFile);
+        sbDoc = app.open(sbFile);
         try { app.executeMenuCommand('doc-color-rgb'); } catch (eRgb) {}
 
         // מצב bottom → Artboard 2 + sidebar2 ; מצב side → Artboard 1 + Sidebar
@@ -434,7 +416,6 @@ function mainNumOrder() {
                 $.writeln("sidebar2 layer not found — fallback to activeLayer");
                 sbLayer = sbDoc.activeLayer;
             }
-            setNumWhole(sbDoc, last4);
             setNumWhole(sbLayer, last4);
         } else {
             srcAbIndex = 0;
@@ -444,7 +425,6 @@ function mainNumOrder() {
                 sbLayer = sbDoc.activeLayer;
                 $.writeln("Using activeLayer as sidebar source: " + sbLayer.name);
             }
-            setNumDigitsSide(sbDoc, last4);
             setNumDigitsSide(sbLayer, last4);
         }
 
@@ -458,9 +438,7 @@ function mainNumOrder() {
 
         var finalBar = groupLayerItemsOnArtboard(sbLayer, srcAbRect);
         if (!finalBar || finalBar.pageItems.length === 0) {
-            $.writeln("ERROR: No sidebar items found on source artboard");
-            sbDoc.close(SaveOptions.DONOTSAVECHANGES);
-            return;
+            throw new Error("No sidebar items found on source artboard");
         }
 
         // שמירת המיקום היחסי לארטבורד המקור לפני ההעתקה
@@ -470,6 +448,13 @@ function mainNumOrder() {
 
         pdfDoc.activate();
         app.activeDocument = pdfDoc;
+
+        $.writeln("--- Resize first page ---");
+        if (mode === "bottom") {
+            resizeFirstArtboardBottom(pdfDoc, abRect);
+        } else {
+            resizeFirstArtboardSide(pdfDoc, abRect);
+        }
 
         var sidebarFinalLayer;
         try {
@@ -481,10 +466,6 @@ function mainNumOrder() {
         pdfDoc.activeLayer = sidebarFinalLayer;
 
         var pastedBar = finalBar.duplicate(sidebarFinalLayer, ElementPlacement.PLACEATBEGINNING);
-        sbDoc.close(SaveOptions.DONOTSAVECHANGES);
-
-        pdfDoc.activate();
-        app.activeDocument = pdfDoc;
 
         // מיקום זהה ליחס לארטבורד כמו בקובץ Sidebar_NumOrder.ai
         // (לא דריסה לשמאל/למעלה של העמוד — שומר את ההצמדה מהעיצוב)
@@ -496,16 +477,25 @@ function mainNumOrder() {
         try { app.executeMenuCommand('ungroup'); } catch (eU) {}
 
         $.writeln("=== SIDEBAR NUMORDER COMPLETE ===");
-    } catch (e) {
-        $.writeln("=== ERROR IN NUMORDER SIDEBAR ===");
-        $.writeln(e.toString());
+        return true;
+    } finally {
         try {
-            if (typeof $.global.targetMasterDoc !== "undefined" && $.global.targetMasterDoc !== null) {
-                $.global.targetMasterDoc.activate();
-                app.activeDocument = $.global.targetMasterDoc;
+            if (sbDoc) {
+                sbDoc.activate();
+                if (app.activeDocument.fullName.fsName.toLowerCase() !== sbFile.fsName.toLowerCase()) {
+                    throw new Error("Could not activate the order-number template: " + sbFile.fsName);
+                }
+                sbDoc.close(SaveOptions.DONOTSAVECHANGES);
             }
-        } catch (err) {}
+        } finally {
+            pdfDoc.activate();
+        }
     }
 }
 
-mainNumOrder();
+try {
+    $.global.numOrderSidebarApplied = mainNumOrder() === true;
+} catch (error) {
+    if ($.global.targetMasterDoc) throw error;
+    $.writeln("ERROR IN NUMORDER SIDEBAR: " + error);
+}
