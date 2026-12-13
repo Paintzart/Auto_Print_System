@@ -960,10 +960,12 @@ JSX_CLEAN_PRINT_SIMULATION_DETAILS = r"""
     function cleanSimulationLayers(container) {
         for (var i = container.layers.length - 1; i >= 0; i--) {
             var layer = container.layers[i];
-            if (layer.name !== "Simulation") {
-                cleanSimulationLayers(layer);
+            if (layer.name === "Sidebar_Layer") {
+                removeSimulationItem(layer);
                 continue;
             }
+            cleanSimulationLayers(layer);
+            if (layer.name !== "Simulation") continue;
             removeSimulationItem(simulationItem(layer, "Customer_Name", "TextFrame", true));
             removeSimulationItem(simulationItem(layer, "Line", null, true));
             if (!keepOrderNumber) {
