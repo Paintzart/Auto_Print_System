@@ -5,6 +5,7 @@ import os
 import uuid
 import time
 import json
+import re
 import shutil
 import tempfile
 from contextlib import contextmanager
@@ -3756,6 +3757,19 @@ def order_simulation_layers(app):
     run_jsx(app, JSX_SIMULATION_STACKING + "\norderSimulationLayers(app.activeDocument);")
 
 
+SIMULATION_EXTRA_COLOR_LIMIT = 16
+
+
+def split_type_label(value: str) -> tuple[str, str]:
+    """The order uses a pipe to separate the Hebrew and English labels."""
+    first, separator, rest = (value or '').partition('|')
+    first = first.strip()
+    if not separator and not re.search(r'[\u0590-\u05ff]', first) and re.search(r'[A-Za-z]', first):
+        return '', first
+    english = '  '.join(part.strip() for part in rest.split('|') if part.strip())
+    return first, english
+
+
 JSX_SIMULATION_DETAILS = r"""
 (function() {
     var data = %SIMULATION_DATA%;
@@ -3768,6 +3782,43 @@ JSX_SIMULATION_DETAILS = r"""
         color.green = values[1];
         color.blue = values[2];
         return color;
+    }
+
+    function writeTypeLabel(field, hebrew, english) {
+        var gap = hebrew && english ? "  " : "";
+        writeSimulationText(field, hebrew + gap + english);
+        // Illustrator calls the Western 0–9 glyphs "Arabic" in its digit set menu.
+        field.textRange.characterAttributes.digitSet = DigitSetType.ARABIC_DIGITS;
+        field.textRange.characterAttributes.dirOverride = DirOverrideType.DEFAULT_DIRECTION;
+        if (hebrew) {
+            var bold = field.textRange;
+            bold.end = bold.start + hebrew.length;
+            bold.characterAttributes.textFont = app.textFonts.getByName("SegoeUI-Bold");
+            bold.characterAttributes.size = 18;
+            // Keep dimensions such as 150*100 in their input order inside RTL text.
+            var numbers = /\d+(?:[*\/.-]\d+)+/g;
+            var match;
+            while ((match = numbers.exec(hebrew)) !== null) {
+                var dimension = field.textRange;
+                dimension.start += match.index;
+                dimension.end = dimension.start + match[0].length;
+                dimension.characterAttributes.dirOverride = DirOverrideType.LEFT_TO_RIGHT_DIRECTION;
+            }
+        }
+        if (english) {
+            var light = field.textRange;
+            light.start += hebrew.length;
+            light.characterAttributes.textFont = app.textFonts.getByName("SegoeUI-Light");
+            light.characterAttributes.size = 10;
+            if (gap) {
+                var space = field.textRange;
+                space.start += hebrew.length;
+                space.end = space.start + gap.length;
+                space.characterAttributes.dirOverride = DirOverrideType.RIGHT_TO_LEFT_DIRECTION;
+            }
+            light.start += gap.length;
+            light.characterAttributes.dirOverride = DirOverrideType.LEFT_TO_RIGHT_DIRECTION;
+        }
     }
 
     function setFill(item, values) {
@@ -3794,7 +3845,7 @@ JSX_SIMULATION_DETAILS = r"""
             return false;
         }
         var populated = false;
-        // Old templates also have slots 20–24. Remove those unused swatches.
+        // Remove unused swatches from older templates with up to 24 slots.
         for (var i = 1; i <= 24; i++) {
             var box = simulationItem(group, "Color_" + i, "PathItem", false);
             if (!box) continue;
@@ -3814,52 +3865,6 @@ JSX_SIMULATION_DETAILS = r"""
                 box.remove();
                 populated = true;
             }
-        }
-        return populated;
-    }
-
-    function colorThreadNumber(thread, index, ink) {
-        var label = String(index);
-        var number = simulationItem(thread, label, "TextFrame", false);
-        if (!number) {
-            for (var i = 0; i < thread.textFrames.length; i++) {
-                var field = thread.textFrames[i];
-                if (field.contents.replace(/^\s+|\s+$/g, "") === label) {
-                    number = field;
-                    break;
-                }
-            }
-        }
-        if (!number) return;
-        unlockSimulationItem(number);
-        number.textRange.characterAttributes.fillColor = ink;
-    }
-
-    function updateThreadSwatches() {
-        var group = simulationItem(simulation, "Embroidery", "GroupItem", true);
-        if (!group) return false;
-        if (!data.threadColors.length) {
-            removeSimulationItem(group);
-            return false;
-        }
-        var populated = false;
-        for (var i = 1; i <= 6; i++) {
-            // Some templates give slots 1 and 6 the same group name.
-            var swatch = simulationItem(group, "Color_" + i, "PathItem", false);
-            if (!swatch) continue;
-            var thread = swatch.parent;
-            if (i > data.threadColors.length) {
-                removeSimulationItem(thread);
-                continue;
-            }
-            var color = data.threadColors[i - 1];
-            var brightness = 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2];
-            var channel = brightness < 128 ? 255 : 0;
-            var ink = rgb([channel, channel, channel]);
-            setFill(swatch, color);
-            if (swatch.stroked) swatch.strokeColor = ink;
-            colorThreadNumber(thread, i, ink);
-            populated = true;
         }
         return populated;
     }
@@ -3884,16 +3889,17 @@ JSX_SIMULATION_DETAILS = r"""
     writeSimulationText(customer, data.customerName);
     var fabric = simulationItem(simulation, "type", "TextFrame", false) ||
                  simulationItem(simulation, "Type", "TextFrame", false);
-    var hasFabric = !!(fabric && data.fabricType);
+    var hasFabric = !!(fabric && (data.typeHebrew || data.typeEnglish));
     if (hasFabric) {
-        writeSimulationText(fabric, data.fabricType);
+        writeTypeLabel(fabric, data.typeHebrew, data.typeEnglish);
     } else {
         removeSimulationItem(fabric);
     }
     var hasExtraColors = updateProductSwatches();
-    var hasThreads = updateThreadSwatches();
+    // Older templates still contain the unused embroidery group.
+    removeSimulationItem(simulationItem(simulation, "Embroidery", "GroupItem", true));
     var line = simulationItem(simulation, "Line", null, true);
-    if (!hasExtraColors && !hasThreads && !hasFabric) {
+    if (!hasExtraColors && !hasFabric) {
         removeSimulationItem(line);
     }
 })();
@@ -3901,14 +3907,15 @@ JSX_SIMULATION_DETAILS = r"""
 
 
 def apply_simulation_details(
-    app, *, order_id, customer_name, fabric_type, extra_colors, thread_colors
+    app, *, order_id, customer_name, fabric_type, extra_colors
 ):
+    hebrew, english = split_type_label(fabric_type)
     data = {
         "orderNumber": str(order_id or ""),
         "customerName": customer_name,
-        "fabricType": fabric_type,
-        "extraColors": [[hex_to_rgb(color) for color in pair] for pair in extra_colors[:19]],
-        "threadColors": [hex_to_rgb(color) for color in thread_colors[:6]],
+        "typeHebrew": hebrew,
+        "typeEnglish": english,
+        "extraColors": [[hex_to_rgb(color) for color in pair] for pair in extra_colors[:SIMULATION_EXTRA_COLOR_LIMIT]],
     }
     script = JSX_SIMULATION_DETAILS.replace("%SIMULATION_DATA%", json.dumps(data))
     run_jsx(app, JSX_SIMULATION_ITEMS + script)

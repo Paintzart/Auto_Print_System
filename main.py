@@ -435,24 +435,13 @@ def apply_product_simulation_details(app, order, order_id, customer_name):
         if pair:
             extra_colors.append(pair)
 
-    thread_colors = []
-    raw_threads = order.get('embroidery_thread_colors')
-    if isinstance(raw_threads, list):
-        for value in raw_threads[:6]:
-            color = try_parse_hex_color(value)
-            if color:
-                thread_colors.append(color)
-
-    fabric_type = ''
-    if order.get('product_type', 'Shirt') == 'Shirt':
-        fabric_type = str(order.get('fabric_type') or order.get('fabricType') or '').strip()
+    fabric_type = order.get('fabric_type') or order.get('fabricType') or order.get('type')
     apply_simulation_details(
         app,
         order_id=order_id,
         customer_name=customer_name.strip() if isinstance(customer_name, str) else '',
-        fabric_type=fabric_type,
+        fabric_type=str(fabric_type or '').strip(),
         extra_colors=extra_colors,
-        thread_colors=thread_colors,
     )
 
 
