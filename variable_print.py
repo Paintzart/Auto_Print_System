@@ -631,8 +631,7 @@ def process_variable_product_to_temp(
         TEMP_AI_DIR,
         TEMPLATES,
         apply_product_simulation_details,
-        get_hex_smart,
-        normalize_split_product_color,
+        resolve_product_colors,
         resolve_sim_and_print_colors,
         side_is_active,
         vec_single,
@@ -654,11 +653,7 @@ def process_variable_product_to_temp(
 
         order_prefix = os.path.basename(folder.rstrip("\\/")) or "order"
 
-        col_raw = normalize_split_product_color(order.get("product_color_hebrew", ""))
-        parts = [p.strip() for p in col_raw.split("-")] if "-" in col_raw else [col_raw]
-        h1 = get_hex_smart(parts[0])
-        h2 = get_hex_smart(parts[1]) if len(parts) >= 2 else h1
-        is_split = len(parts) >= 2
+        h1, h2, is_split = resolve_product_colors(order)
         doc, app = open_and_color_template(t_path, h1, h2, is_split, prod)
 
         for side in variable_sides:

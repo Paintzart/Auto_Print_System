@@ -576,9 +576,21 @@ try {
         try { s2 = mainGrp.groupItems.getByName("Side2"); hasSide2 = true; } catch(e) {}
         if(isSplit && hasSide1 && hasSide2) {
             col(s1, %R1%, %G1%, %B1%, %SR1%, %SG1%, %SB1%, isHoodie);
-            col(s2, %R2%, %G2%, %B2%, %SR2%, %SG2%, %SB2%, isHoodie);
+            if (prodName === "Fleece2") {
+                col(s2, %R2%, %G2%, %B2%, %SR1%, %SG1%, %SB1%, isHoodie);
+            } else {
+                col(s2, %R2%, %G2%, %B2%, %SR2%, %SG2%, %SB2%, isHoodie);
+            }
         } else {
             col(mainGrp, %R1%, %G1%, %B1%, %SR1%, %SG1%, %SB1%, isHoodie);
+        }
+        if (prodName === "Fleece2" && hasSide1) {
+            // Use the body outline for every seam without filling the open paths.
+            var outline = s1.pathItems[0].strokeColor;
+            var seams = mainGrp.groupItems.getByName("String").pathItems;
+            for (var i = 0; i < seams.length; i++) {
+                if (seams[i].stroked && !seams[i].filled) seams[i].strokeColor = outline;
+            }
         }
     }
 } catch(e) { }

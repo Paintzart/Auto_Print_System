@@ -70,12 +70,14 @@ TEMPLATES = {
     'Long Chef Jacket': os.path.join(BASE_DIR, 'Simulations', 'Long Chef Jacket.ai'),
     'Overalls': os.path.join(BASE_DIR, 'Simulations', 'Overalls.ai'),
     'Neck Warmer': os.path.join(BASE_DIR, 'Simulations', 'Neck Warmer.ai'),
+    'Neck Warmer 2': os.path.join(BASE_DIR, 'Simulations', 'Neck Warmer 2.ai'),
     'Mesh Laundry Basket': os.path.join(BASE_DIR, 'Simulations', 'Mesh Laundry Basket.ai'),
     'Laundry Basket': os.path.join(BASE_DIR, 'Simulations', 'Laundry Basket.ai'),
     'Scarf': os.path.join(BASE_DIR, 'Simulations', 'Scarf.ai'),
     'Schlocker': os.path.join(BASE_DIR, 'Simulations', 'Schlocker.ai'),
     'Raglan Shirt': os.path.join(BASE_DIR, 'Simulations', 'Raglan Shirt.ai'),
     'Polo': os.path.join(BASE_DIR, 'Simulations', 'Polo.ai'),
+    'Pocket polo': os.path.join(BASE_DIR, 'Simulations', 'Pocket polo.ai'),
     'Sweater': os.path.join(BASE_DIR, 'Simulations', 'Sweater.ai'),
     'Softshell': os.path.join(BASE_DIR, 'Simulations', 'Softshell.ai'),
     'Short': os.path.join(BASE_DIR, 'Simulations', 'Short.ai'),
@@ -85,6 +87,7 @@ TEMPLATES = {
     'Sweatpants': os.path.join(BASE_DIR, 'Simulations', 'Sweatpants.ai'),
     'Zippered Hoodie': os.path.join(BASE_DIR, 'Simulations', 'Zippered Hoodie.ai'),
     'Wide Brimmed Hat': os.path.join(BASE_DIR, 'Simulations', 'Wide Brimmed Hat.ai'),
+    'Wide Brimmed Hat 2': os.path.join(BASE_DIR, 'Simulations', 'Wide Brimmed Hat 2.ai'),
     'Undershirt': os.path.join(BASE_DIR, 'Simulations', 'Undershirt.ai'),
     'Vneck shirt': os.path.join(BASE_DIR, 'Simulations', 'Vneck shirt.ai'),
     'Mesh hat': os.path.join(BASE_DIR, 'Simulations', 'Mesh hat.ai'),
@@ -221,6 +224,33 @@ def normalize_split_product_color(col_raw: str) -> str:
     if _is_burgundy_color_name(first) and _is_gray_color_name(second):
         return f"{second}-{first}"
     return col_raw
+
+DUAL_COLOR_TEMPLATES = {"Fleece2", "Neck Warmer 2", "Wide Brimmed Hat 2"}
+
+
+def resolve_product_colors(order):
+    raw = order.get("product_color_hebrew") or ""
+    if order.get("product_type") in DUAL_COLOR_TEMPLATES:
+        # Explicit fields take precedence. Older orders may only contain a pair.
+        first = (order.get("product_color_1_hebrew") or "").strip()
+        second = (order.get("product_color_2_hebrew") or "").strip()
+        if not first and not second:
+            first, _, second = raw.partition("-")
+        first, second = first.strip(), second.strip()
+        if first in ("לא צוין", "לא צויין"):
+            first = ""
+        if second in ("לא צוין", "לא צויין"):
+            second = ""
+        if order["product_type"] == "Wide Brimmed Hat 2":
+            first = first or ("שחור" if _is_olive_color_name(second) else "זית")
+            second = second or ("זית" if _is_black_color_name(first) else "שחור")
+        return get_hex_smart(first), get_hex_smart(second or "שחור"), True
+
+    parts = normalize_split_product_color(raw).split("-")
+    primary = get_hex_smart(parts[0].strip())
+    secondary = get_hex_smart(parts[1].strip()) if len(parts) >= 2 else primary
+    return primary, secondary, len(parts) >= 2
+
 
 def get_unique_filename(path):
     if not os.path.exists(path): return path
@@ -491,11 +521,7 @@ def process_single_product_to_temp(order, idx, folder, is_wholesale=False, order
                 res = vec_single(loc, folder, API_ID, API_SECRET)
                 if res:
                     svgs[s] = res
-        col_raw = normalize_split_product_color(order.get('product_color_hebrew', ""))
-        parts = [p.strip() for p in col_raw.split("-")] if "-" in col_raw else [col_raw]
-        h1 = get_hex_smart(parts[0])
-        h2 = get_hex_smart(parts[1]) if len(parts) >= 2 else h1
-        is_split = len(parts) >= 2
+        h1, h2, is_split = resolve_product_colors(order)
         doc, app = open_and_color_template(t_path, h1, h2, is_split, prod)
         has_sleeve_print = any(
             side_is_active(order.get(side)) and not order[side].get('_skip_print_layer')
