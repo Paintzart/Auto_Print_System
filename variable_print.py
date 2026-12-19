@@ -236,10 +236,10 @@ def _side_is_active(loc_data: Dict[str, Any]) -> bool:
     return bool(loc_data.get("exists"))
 
 
-def _enrich_side_data(side: str, data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def _enrich_side_data(side: str, data: Optional[Dict[str, Any]], product_type: str) -> Dict[str, Any]:
     from main import enrich_side_data
 
-    return enrich_side_data(side, data)
+    return enrich_side_data(side, data, product_type)
 
 
 def vectorize_variant(
@@ -657,7 +657,7 @@ def process_variable_product_to_temp(
         doc, app = open_and_color_template(t_path, h1, h2, is_split, prod)
 
         for side in variable_sides:
-            loc = _enrich_side_data(side, order.get(side, {}) or {})
+            loc = _enrich_side_data(side, order.get(side, {}) or {}, prod)
             variants = normalize_variants(loc)
             if not is_template_side(loc):
                 setup_variable_print_slots(
@@ -672,7 +672,7 @@ def process_variable_product_to_temp(
         for side in SIDE_KEYS:
             if side in variable_sides:
                 continue
-            loc = _enrich_side_data(side, order.get(side, {}) or {})
+            loc = _enrich_side_data(side, order.get(side, {}) or {}, prod)
             if not side_is_active(loc):
                 continue
             if not loc.get("file") or not os.path.exists(loc["file"]):

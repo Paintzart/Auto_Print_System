@@ -547,7 +547,18 @@ function col(it, r, g, b, sr, sg, sb, noStroke) {
     var f = new RGBColor(); f.red=r; f.green=g; f.blue=b;
     var s = new RGBColor(); s.red=sr; s.green=sg; s.blue=sb;
     if(it.name && (it.name.indexOf("String")!==-1 || it.name.indexOf("מיתר")!==-1)) return;
+    // The combined cap has colored trim against white, even for dark colors.
+    if (it.typename === "PathItem" && it.name && it.name.indexOf("Cap_Trim_") === 0) {
+        it.fillColor = f;
+        return;
+    }
     if(it.typename==='PathItem' && !it.clipping){
+        // Preserve the jersey drawing's open seams and cords.
+        if (it.name === "Jersey_Fabric" || it.name === "Jersey_Line") {
+            if (it.name === "Jersey_Fabric") it.fillColor = f;
+            if (it.stroked) it.strokeColor = s;
+            return;
+        }
         it.filled=true; it.fillColor=f;
         it.stroked=true; it.strokeColor=s; it.strokeWidth=1; if(noStroke){ it.stroked=false; } // דילוג על מיתר עבור Hoodie
     } else if(it.typename==='CompoundPathItem'){
@@ -583,6 +594,15 @@ try {
             }
         } else {
             col(mainGrp, %R1%, %G1%, %B1%, %SR1%, %SG1%, %SB1%, isHoodie);
+        }
+        // The closure sits above the fixed grey bands and follows the body outline.
+        if (prodName === "High Visibility Vest" || prodName === "Tactical Vest") {
+            var trim = l.groupItems.getByName("String");
+            var closure = trim.pathItems.getByName("Vest_Closure");
+            var outlineColor = new RGBColor();
+            outlineColor.red = %SR1%; outlineColor.green = %SG1%; outlineColor.blue = %SB1%;
+            closure.strokeColor = outlineColor;
+            closure.strokeWidth = 1;
         }
         if (prodName === "Fleece2" && hasSide1) {
             // Use the body outline for every seam without filling the open paths.
@@ -765,8 +785,8 @@ function sizeTextFrame(simulation, label) {
     if (label !== "size_Left_Sleeve" && label !== "size_Right_Sleeve") return named;
 
     // Some sleeve captions in existing templates have a different or swapped object name.
-    var left = "שרוול שמאל";
-    var right = "שרוול ימין";
+    var left = /(?:שרוול|רגל) שמאל/;
+    var right = /(?:שרוול|רגל) ימין/;
     var wanted = label === "size_Left_Sleeve" ? left : right;
     var opposite = label === "size_Left_Sleeve" ? right : left;
     function plainText(frame) {
@@ -777,9 +797,9 @@ function sizeTextFrame(simulation, label) {
         var frame = simulation.textFrames[i];
         if (frame.parent !== simulation) continue;
         var text = plainText(frame);
-        if (text.indexOf(wanted) !== -1 && text.indexOf("רוחב הדפס") !== -1) return frame;
+        if (wanted.test(text) && text.indexOf("רוחב הדפס") !== -1) return frame;
     }
-    return named && plainText(named).indexOf(opposite) === -1 ? named : null;
+    return named && !opposite.test(plainText(named)) ? named : null;
 }
 """
 
@@ -789,19 +809,23 @@ def update_size_label(doc, app, name, w, txt):
         return
     width_cm = int(round(w / 28.34645))
     label = json.dumps(name)
-    contents = json.dumps(f"{txt} רוחב הדפס {width_cm} ס”מ")
+    caption = json.dumps(txt)
+    measurement = json.dumps(f" רוחב הדפס {width_cm} ס”מ")
     run_jsx(app, JSX_SIMULATION_ITEMS + f"""
 (function() {{
     var simulation;
     try {{ simulation = app.activeDocument.layers.getByName("Simulation"); }} catch(e) {{ return; }}
     var field = sizeTextFrame(simulation, {label});
     if (!field) return;
-    writeSimulationText(field, {contents});
+    var caption = {caption};
+    // Direct placement calls may only know the legacy sleeve ID.
+    if (/רגל (ימין|שמאל)/.test(field.contents)) caption = caption.replace(/^שרוול /, "רגל ");
+    writeSimulationText(field, caption + {measurement});
     var semibold = app.textFonts.getByName("SegoeUI-Semibold");
     var semilight = app.textFonts.getByName("SegoeUI-Semilight");
     var range = field.textRange;
     range.characterAttributes.textFont = semilight;
-    for (var i = 0; i < {len(txt)}; i++) {{
+    for (var i = 0; i < caption.length; i++) {{
         range.characters[i].characterAttributes.textFont = semibold;
     }}
 }})();

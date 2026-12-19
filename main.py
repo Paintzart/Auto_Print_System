@@ -43,6 +43,9 @@ TEMPLATES = {
     'Bandana Cap': os.path.join(BASE_DIR, 'Simulations', 'Bandana Cap.ai'),
     'Baby Bodysuit': os.path.join(BASE_DIR, 'Simulations', 'Baby Bodysuit.ai'),
     'Apron': os.path.join(BASE_DIR, 'Simulations', 'Apron.ai'),
+    'Kids Apron': os.path.join(BASE_DIR, 'Simulations', 'Kids Apron.ai'),
+    'Short Waist Apron': os.path.join(BASE_DIR, 'Simulations', 'Short Waist Apron.ai'),
+    'Long Waist Apron': os.path.join(BASE_DIR, 'Simulations', 'Long Waist Apron.ai'),
     'Buff': os.path.join(BASE_DIR, 'Simulations', 'Buff.ai'),
     'Boxers': os.path.join(BASE_DIR, 'Simulations', 'Boxers.ai'),
     'Beanie': os.path.join(BASE_DIR, 'Simulations', 'Beanie.ai'),
@@ -83,6 +86,7 @@ TEMPLATES = {
     'Short': os.path.join(BASE_DIR, 'Simulations', 'Short.ai'),
     'Triangular Bandana': os.path.join(BASE_DIR, 'Simulations', 'Triangular Bandana.ai'),
     'Towel': os.path.join(BASE_DIR, 'Simulations', 'Towel.ai'),
+    'Towel 30x30': os.path.join(BASE_DIR, 'Simulations', 'Towel 30x30.ai'),
     'Tactical Vest': os.path.join(BASE_DIR, 'Simulations', 'Tactical Vest.ai'),
     'Sweatpants': os.path.join(BASE_DIR, 'Simulations', 'Sweatpants.ai'),
     'Zippered Hoodie': os.path.join(BASE_DIR, 'Simulations', 'Zippered Hoodie.ai'),
@@ -369,13 +373,24 @@ def resolve_reuse_product_number(ref_product, products_all) -> int:
     raise ValueError(f"reuse_print_from product {ref_product} not found in order")
 
 
-def enrich_side_data(side: str, data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def enrich_side_data(side: str, data: Optional[Dict[str, Any]], product_type: str = "") -> Dict[str, Any]:
     merged = dict(SIDE_DEFAULTS.get(side, {}))
     if data:
         merged.update({
             k: v for k, v in data.items()
             if k not in ('prefix', 'label', 'heb') and v is not None and v != ''
         })
+    # Keep the placement compatible with the destination apron, including reused prints.
+    if side == "front":
+        if product_type in ("Short Waist Apron", "Long Waist Apron"):
+            merged["category"] = "Pocket"
+        elif product_type == "Kids Apron" or (product_type == "Apron" and merged["category"] != "Pocket"):
+            merged["category"] = "A4"
+    # Leg placements keep the existing sleeve IDs for orders and AI layers.
+    if side in ("right_sleeve", "left_sleeve") and product_type in ("Boxers", "Cargo Pants", "Sweatpants", "Overalls"):
+        merged["heb"] = "רגל ימין" if side == "right_sleeve" else "רגל שמאל"
+        if product_type == "Overalls" and merged["category"] == "Sleeve":
+            merged["category"] = "Sleeve2"
     return merged
 
 
@@ -528,7 +543,7 @@ def process_single_product_to_temp(order, idx, folder, is_wholesale=False, order
             for side in ('right_sleeve', 'left_sleeve')
         )
         for s in sides:
-            d = enrich_side_data(s, order.get(s, {}) or {})
+            d = enrich_side_data(s, order.get(s, {}) or {}, prod)
             if not side_is_active(d) or not svgs.get(s):
                 continue
             is_r = d.get('no_vectorization', False)
@@ -831,12 +846,14 @@ function runMerge(outputPath, files, includeSidebar) {{
         mergeStage = "opening master document";
         masterDoc = openFileSafe(files[0]);
         var masterMetrics = calculateLayoutMetrics(masterDoc);
+        var boxes = [masterMetrics];
         var maxWidth = masterMetrics.width;
         var maxHeight = masterMetrics.height;
         for (var i = 1; i < files.length; i++) {{
             mergeStage = "measuring input " + (i + 1);
             var tempDoc = openFileSafe(files[i]);
             var m = calculateLayoutMetrics(tempDoc);
+            boxes.push(m);
             if (m.width > maxWidth) maxWidth = m.width;
             if (m.height > maxHeight) maxHeight = m.height;
             tempDoc.close(SaveOptions.DONOTSAVECHANGES);
@@ -847,14 +864,14 @@ function runMerge(outputPath, files, includeSidebar) {{
         var STEP_Y = maxHeight + GAP_Y;
         var COLS = {int(VARIABLE_PRINT_COLS)};
         $.writeln("Merge grid: " + files.length + " products, STEP_X=" + STEP_X + " STEP_Y=" + STEP_Y + " COLS=" + COLS);
+        mergeStage = "planning artboard positions";
+        var offsets = planMergeOffsets(boxes, COLS, STEP_X, STEP_Y, GAP_X, GAP_Y);
         mergeStage = "organizing master document";
         masterDoc.activate();
         organizeMasterContent(masterDoc);
         for (var j = 1; j < files.length; j++) {{
             mergeStage = "merging input " + (j + 1);
-            var col = j % COLS;
-            var row = Math.floor(j / COLS);
-            processNextFileFast(masterDoc, files[j], (j+1).toString(), col * STEP_X, -(row * STEP_Y));
+            processNextFileFast(masterDoc, files[j], (j+1).toString(), offsets[j][0], offsets[j][1]);
         }}
         function docHasSidebarLayer(doc) {{
             function scan(container) {{
@@ -880,7 +897,67 @@ function runMerge(outputPath, files, includeSidebar) {{
         var preset = savePressQualityPDF(masterDoc, outputPath);
         return preset + "|" + hasSidebar;
     }}
-    // --- שאר הפונקציות (calculateLayoutMetrics, organizeMasterContent וכו') נשארות ללא שינוי ---
+    // Keep the original grid for ordinary orders. A wide flag can otherwise
+    // push even a small product outside Illustrator's standard canvas (AOoC).
+    function planMergeOffsets(boxes, cols, stepX, stepY, gapX, gapY) {{
+        var limit = 7200; // points from the centre, with room for artwork bleed
+        var offsets = [], i, b, dx, dy;
+        function fits(box, x, y) {{
+            return box.left + x >= -limit && box.right + x <= limit &&
+                   box.bottom + y >= -limit && box.top + y <= limit;
+        }}
+        for (i = 0; i < boxes.length; i++) {{
+            dx = (i % cols) * stepX;
+            dy = -Math.floor(i / cols) * stepY;
+            if (i && !fits(boxes[i], dx, dy)) break;
+            offsets.push([dx, dy]);
+        }}
+        if (i === boxes.length) return offsets;
+
+        // The first document stays in place. Fill horizontal rows using the
+        // actual bounds of each input, including its print artboards.
+        var master = boxes[0], rows = [
+            {{left: master.left, right: master.right, top: master.top, bottom: master.bottom}}
+        ];
+        offsets = [[0, 0]];
+        // Pack taller inputs first so that short inputs cannot waste a whole row.
+        // Offsets are indexed by the original input order, which is also the PDF order.
+        var indices = [];
+        for (i = 1; i < boxes.length; i++) indices.push(i);
+        indices.sort(function(a, b) {{ return boxes[b].height - boxes[a].height || a - b; }});
+        for (var p = 0; p < indices.length; p++) {{
+            i = indices[p];
+            b = boxes[i];
+            var placed = false;
+            for (var r = 0; r < rows.length; r++) {{
+                var row = rows[r];
+                if (b.height > row.top - row.bottom) continue;
+                dy = row.top - b.top;
+                dx = row.right + gapX - b.left;
+                if (!fits(b, dx, dy)) dx = row.left - gapX - b.right;
+                if (!fits(b, dx, dy)) continue;
+                row.left = Math.min(row.left, b.left + dx);
+                row.right = Math.max(row.right, b.right + dx);
+                placed = true;
+                break;
+            }}
+            if (!placed) {{
+                var top = rows[rows.length - 1].bottom - gapY;
+                if (top - b.height < -limit) top = rows[0].top + gapY + b.height;
+                dx = -limit - b.left;
+                dy = top - b.top;
+                if (!fits(b, dx, dy)) {{
+                    throw new Error("Input " + (i + 1) + " does not fit on the Illustrator canvas");
+                }}
+                var extra = {{left: -limit, right: -limit + b.width, top: top, bottom: top - b.height}};
+                if (top > rows[0].top) rows.unshift(extra);
+                else rows.push(extra);
+            }}
+            offsets[i] = [dx, dy];
+        }}
+        return offsets;
+    }}
+
     function calculateLayoutMetrics(doc) {{
         var minX = Infinity; var maxX = -Infinity; var maxY = -Infinity; var minY = Infinity;
         for (var i = 0; i < doc.artboards.length; i++) {{
@@ -888,7 +965,7 @@ function runMerge(outputPath, files, includeSidebar) {{
             if (r[0] < minX) minX = r[0]; if (r[2] > maxX) maxX = r[2];
             if (r[1] > maxY) maxY = r[1]; if (r[3] < minY) minY = r[3];
         }}
-        return {{ width: Math.abs(maxX - minX), height: Math.abs(maxY - minY) }};
+        return {{ left: minX, right: maxX, top: maxY, bottom: minY, width: maxX - minX, height: maxY - minY }};
     }}
     function organizeMasterContent(doc) {{
         app.executeMenuCommand('unlockAll'); app.executeMenuCommand('showAll');
