@@ -7,6 +7,8 @@ FILES_TO_UPDATE = {
     "run_me.py": "https://raw.githubusercontent.com/Paintzart/Auto_Print_System/refs/heads/main/run_me.py", # הוא מעדכן את עצמו!
     "Setup_System.bat": "https://raw.githubusercontent.com/Paintzart/Auto_Print_System/refs/heads/main/Setup_System.bat",
     "run_auto.bat": "https://raw.githubusercontent.com/Paintzart/Auto_Print_System/refs/heads/main/run_auto.bat",
+    "morning_check.py": "https://raw.githubusercontent.com/Paintzart/Auto_Print_System/refs/heads/main/morning_check.py",
+    "Check_Morning.bat": "https://raw.githubusercontent.com/Paintzart/Auto_Print_System/refs/heads/main/Check_Morning.bat",
     "main.py": "https://raw.githubusercontent.com/Paintzart/Auto_Print_System/refs/heads/main/main.py",
     "vectorizer_ops.py": "https://raw.githubusercontent.com/Paintzart/Auto_Print_System/refs/heads/main/vectorizer_ops.py",
     "server.js": "https://raw.githubusercontent.com/Paintzart/Auto_Print_System/refs/heads/main/server.js",
