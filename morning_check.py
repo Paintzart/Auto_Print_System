@@ -11,7 +11,22 @@ import time
 
 
 ROOT = Path(__file__).resolve().parent
-REPORT = ROOT / "morning-check.txt"
+REPORT_DIR = ROOT / "בדיקת בוקר"
+REPORT: Path
+
+
+def create_report():
+    REPORT_DIR.mkdir(exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    number = 1
+    while True:
+        suffix = "" if number == 1 else f"_{number}"
+        path = REPORT_DIR / f"morning-check_{stamp}{suffix}.txt"
+        try:
+            path.touch(exist_ok=False)
+            return path
+        except FileExistsError:
+            number += 1
 
 
 def log(message):
@@ -161,20 +176,25 @@ def main():
     # A stalled COM call must not freeze the report. Only the probe process
     # is stopped on timeout. Illustrator itself is never terminated.
     try:
-        worker = subprocess.run([sys.executable, "-X", "utf8", "-u", __file__, "--pdf"], timeout=90)
+        # Keep the Illustrator results in the same report even across midnight.
+        worker = subprocess.run(
+            [sys.executable, "-X", "utf8", "-u", __file__, "--pdf", REPORT.name], timeout=90
+        )
         return worker.returncode
     except subprocess.TimeoutExpired:
         log("TIMEOUT: check Illustrator for dialogs and wait for the probe to finish before continuing.")
         return 1
     finally:
-        log("Report: morning-check.txt")
+        log(f"Report: {REPORT.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--pdf"]:
+    if len(sys.argv) == 3 and sys.argv[1] == "--pdf":
+        REPORT = REPORT_DIR / Path(sys.argv[2]).name
         try:
             sys.exit(check_illustrator())
         except Exception as error:
             log(f"Illustrator check stopped: {type(error).__name__}: {error}")
             sys.exit(1)
+    REPORT = create_report()
     sys.exit(main())
