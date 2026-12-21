@@ -18,6 +18,8 @@ from typing import Dict, Any, Optional
 sys.stdout.reconfigure(encoding='utf-8')
 # ייבוא הפונקציות הגרפיות
 from illustrator_ops import run_jsx, open_and_color_template, place_and_simulate_print, update_size_label, delete_side_assets, delete_print_layer_only, save_pdf, clean_layout, apply_simulation_details, close_all_illustrator_documents, is_pdf_disguised_as_ai, VARIABLE_PRINT_COLS, VARIABLE_PRINT_GAP_MIN
+from illustrator_ops import (print_log, start_print_log, JSX_VARIABLE_PAGES, parse_variable_pages, expected_variable_counts,
+                             validate_print_pages, IncompletePrintError)
 from illustrator_ops import JSX_SAVE_PRESS_QUALITY_PDF, JSX_SIMULATION_STACKING, stage_pdf
 from vectorizer_ops import IS_TEST_MODE, convert_to_svg
 # --- הגדרות ---
@@ -790,10 +792,13 @@ def create_and_run_merge_script(files_list, output_pdf, order_data=None):
     if show_sidebar and not sidebar_already_applied and sidebar_exists:
         sidebar_function = load_sidebar_function(sidebar_logic_path)
     sidebar_job_js = json.dumps(job_config, ensure_ascii=True)
+    variable_counts = (expected_variable_counts(order_data["products"][0])
+                       if (order_data or {}).get("mode") == "variable" else {})
     jsx_content = f"""
     #target illustrator
 function runMerge(outputPath, files, includeSidebar) {{
     {JSX_SIMULATION_STACKING}
+    {JSX_VARIABLE_PAGES}
     {JSX_SAVE_PRESS_QUALITY_PDF}
     {sidebar_function}
     var mergeStage = "startup";
@@ -894,8 +899,9 @@ function runMerge(outputPath, files, includeSidebar) {{
         reorderArtboardsSafe(masterDoc);
         var hasSidebar = docHasSidebarLayer(masterDoc);
         mergeStage = "saving the merged PDF";
+        var inventory = {json.dumps(bool(variable_counts))} ? variablePages(masterDoc) : "";
         var preset = savePressQualityPDF(masterDoc, outputPath);
-        return preset + "|" + hasSidebar;
+        return preset + "|" + hasSidebar + "|" + inventory;
     }}
     // Keep the original grid for ordinary orders. A wide flag can otherwise
     // push even a small product outside Illustrator's standard canvas (AOoC).
@@ -1073,7 +1079,10 @@ function runMerge(outputPath, files, includeSidebar) {{
             print(f"🔍 DEBUG: File OK: {fp} ({os.path.getsize(fp)} bytes)")
         app = win32com.client.Dispatch("Illustrator.Application")
         print(f"🔍 DEBUG: Illustrator app connected")
-        close_all_illustrator_documents(app)
+        # The variable workflow already closed the product and its templates.
+        # Leave other Illustrator documents alone while merging its private copy.
+        if not variable_counts:
+            close_all_illustrator_documents(app)
         time.sleep(0.5)
         print(f"🔍 DEBUG: Running JavaScript directly...")
         # Avoid DoJavaScriptFile and $.evalFile entirely.  Both depend on
@@ -1110,11 +1119,17 @@ function runMerge(outputPath, files, includeSidebar) {{
             ) from last_method_error
 
         def export_merged_pdf(do_javascript, inputs, include_sidebar):
-            with stage_pdf(output_pdf, illustrator=app) as staged_path:
-                return do_javascript(
+            pages = {}
+            with stage_pdf(output_pdf, illustrator=app, validate=lambda pdf: validate_print_pages(pdf, pages)) as staged_path:
+                result = do_javascript(
                     f"{jsx_content}\nrunMerge({json.dumps(staged_path)}, {json.dumps(inputs)}, "
                     f"{json.dumps(include_sidebar)});"
                 )
+
+                preset, sidebar, snapshot = result.split("|", 2)
+                if variable_counts:
+                    pages.update(parse_variable_pages(snapshot, variable_counts))
+                return preset + "|" + sidebar
 
         def export_with_sidebar_recovery(do_javascript):
             try:
@@ -1144,6 +1159,8 @@ function runMerge(outputPath, files, includeSidebar) {{
             print("⚠️ WARNING: No Sidebar_Layer found in the merged document")
         print(f"✅ DEBUG: PDF saved successfully using {preset}")
         return True
+    except IncompletePrintError:
+        raise
     except Exception as e:
         print(f"Error during execution/save: {e}")
         import traceback
@@ -1162,12 +1179,15 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         try:
             # טעינת הנתונים שהגיעו מהקריאה
-            full_data = json.loads(sys.argv[1])
+            raw_data = sys.stdin.buffer.read().decode("utf-8") if sys.argv[1] == "--stdin" else sys.argv[1]
+            full_data = json.loads(raw_data)
             mode = full_data.get("mode", "standard")
             # שלב 1: חילוץ מספר הזמנה מהנתונים האמיתיים (לא משתנה קבוע)
             raw_order_id = str(full_data.get('order_id', '0000')).strip()
             # לקיחת 4 ספרות אחרונות בלבד
             current_order_4 = raw_order_id[-4:]
+            if mode == "variable":
+                start_print_log(raw_order_id, "הדפסים משתנים")
             # הדפסה לבדיקה בטרמינל (תוכלי לראות מה הוא באמת מזהה)
             print(f"DEBUG: Processing Order ID: {raw_order_id} | Final Name will be: {current_order_4} | mode={mode}")
             products = full_data.get('products', [])
@@ -1230,10 +1250,16 @@ if __name__ == "__main__":
                     counter += 1
                 print(f"DEBUG: Saving Final PDF to: {final_pdf}")
                 create_and_run_merge_script(generated_files, final_pdf, full_data)
+                print_log.info("נשמר קובץ מאוחד %s", os.path.basename(final_pdf))
             else:
                 print("No files created.")
                 sys.exit(1)
+        except IncompletePrintError as error:
+            print_log.error("%s", error)
+            print(f"PRINT_ERROR: {error}", flush=True)
+            sys.exit(1)
         except Exception as e:
+            print_log.error("%s", re.sub(r"https?://\S+", "[URL]", str(e)))
             print(f"Error: {e}")
             import traceback
             traceback.print_exc()

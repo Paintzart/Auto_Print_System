@@ -34,15 +34,28 @@ const PYTHON_EXE = fs.existsSync(venvPythonPath) ? venvPythonPath : 'python';
 
 // Both workflows share one Illustrator session and use the active document.
 let adobeJobQueue = Promise.resolve();
-function runAdobePython(args, label) {
+function runAdobePython(args, label, input) {
     const job = adobeJobQueue.then(() => new Promise((resolve, reject) => {
         const child = spawn(PYTHON_EXE, args, { cwd: __dirname });
-        child.stdout.on('data', (data) => console.log(`[${label}]: ${data}`));
+        let stdoutTail = '';
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data', (data) => {
+            console.log(`[${label}]: ${data}`);
+            stdoutTail = (stdoutTail + data).slice(-8192);
+        });
         child.stderr.on('data', (data) => console.error(`[${label} Error]: ${data}`));
         child.once('error', reject);
+        if (input !== undefined) {
+            child.stdin.on('error', error => console.error('Python input failed:', error.message));
+            child.stdin.end(input, 'utf8');
+        }
         child.once('close', (code, signal) => {
             if (code === 0) resolve();
-            else reject(new Error(`Python process exited with ${signal || `code ${code}`}`));
+            else {
+                const error = new Error(`Python process exited with ${signal || `code ${code}`}`);
+                error.printMessage = stdoutTail.match(/(?:^|\n)PRINT_ERROR: ([^\r\n]+)\s*$/)?.[1];
+                reject(error);
+            }
         });
     }));
     adobeJobQueue = job.catch(() => {});
@@ -106,7 +119,22 @@ app.post('/prepare-print', async (req, res) => {
         let orderPayloadPath = null;
         const itemQtyList = item_quantities ?? itemQuantities ?? [];
         const hasItemQty = Array.isArray(itemQtyList) && itemQtyList.length > 0;
+        // Pass counts only. Customer files and table values stay out of the print payload.
+        const variableCounts = {};
+        const sides = { front: 'Front', back: 'Back', left_sleeve: 'Left_Sleeve', right_sleeve: 'Right_Sleeve' };
+        if (Array.isArray(req.body.products)) {
+            req.body.products.forEach((product, index) => {
+                for (const [side, name] of Object.entries(sides)) {
+                    const variants = (product?.locations?.[side] ?? product?.[side])?.variants;
+                    if (Array.isArray(variants) && variants.length) {
+                        const prefix = index ? 'P' + (index + 1) + '_' : '';
+                        variableCounts[prefix + 'Print_' + name] = variants.length;
+                    }
+                }
+            });
+        }
         const payload = {
+            variable_counts: variableCounts,
             white_print_locations: hasList ? listFromBody : [],
             front_print_2pocket: front2Pocket,
             item_quantities: hasItemQty ? itemQtyList : [],
@@ -114,7 +142,7 @@ app.post('/prepare-print', async (req, res) => {
             logo_thicknesses: hasPerLocationThickness && Array.isArray(logoThicknessList) ? logoThicknessList : [],
             full_print_only: fullPrintOnlyVal,
         };
-        if (hasList || front2Pocket || hasItemQty || hasPerLocationThickness || fullPrintOnlyVal) {
+        if (hasList || front2Pocket || hasItemQty || hasPerLocationThickness || fullPrintOnlyVal || Object.keys(variableCounts).length) {
             orderPayloadPath = path.join(TEMP_DIR, `order_${orderId}_${Date.now()}_payload.json`);
             fs.writeFileSync(orderPayloadPath, JSON.stringify(payload), 'utf8');
             if (hasList) console.log(`   > רשימת הדפס לבן: ${listFromBody.length} מיקומים, קובץ: ${orderPayloadPath}`);
@@ -133,7 +161,7 @@ app.post('/prepare-print', async (req, res) => {
             res.json({ success: true, message: fullPrintOnlyVal ? "קובץ ההדפסה המלא מוכן!" : "הקבצים מוכנים!" });
         } catch (error) {
             console.error("❌ שגיאה בהכנת הדפסה:", error.message);
-            res.status(500).json({ success: false, message: "עיבוד הפייתון נכשל" });
+            res.status(500).json({ success: false, message: error.printMessage || "עיבוד הפייתון נכשל" });
         } finally {
             try { if (fs.existsSync(localFilePath)) fs.unlinkSync(localFilePath); } catch(e) {}
             try { if (orderPayloadPath && fs.existsSync(orderPayloadPath)) fs.unlinkSync(orderPayloadPath); } catch(e) {}
@@ -201,7 +229,12 @@ function maybeSaveLocationFile(loc, prefix) {
 // === פונקציית ההרצה (הישנה והטובה) ===
 function runSingleSimulation(payloadForPython) {
     const pythonScriptPath = path.join(__dirname, 'main.py');
-    return runAdobePython([pythonScriptPath, JSON.stringify(payloadForPython)], 'Sim Python');
+    const data = JSON.stringify(payloadForPython);
+    // A table containing many signed file URLs can exceed the Windows command line limit.
+    if (payloadForPython.mode === 'variable') {
+        return runAdobePython([pythonScriptPath, '--stdin'], 'Sim Python', data);
+    }
+    return runAdobePython([pythonScriptPath, data], 'Sim Python');
 }
 function isBlobUrl(value) {
     return typeof value === 'string' && value.startsWith('blob:');
@@ -455,7 +488,7 @@ app.post('/run-variable-simulation', async (req, res) => {
         res.json({ success: true, message: "ההדמיה וההדפסים המשתנים מוכנים" });
     } catch (error) {
         console.error("❌ תקלה (כתום):", error);
-        res.status(500).json({ success: false, message: "שגיאה בעיבוד הדפס משתנה" });
+        res.status(500).json({ success: false, message: error.printMessage || "שגיאה בעיבוד הדפס משתנה" });
     }
 });
 

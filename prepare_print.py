@@ -1,4 +1,5 @@
 import sys
+from collections import deque
 import os
 import re
 import math
@@ -12,6 +13,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlencode
 from illustrator_ops import (
+    JSX_VARIABLE_PAGES, IncompletePrintError, parse_variable_pages, print_log, start_print_log,
     JSX_SAVE_PRESS_QUALITY_PDF,
     JSX_SIMULATION_ITEMS,
     StagedPDFMissingError,
@@ -1192,30 +1194,46 @@ def close_matching_adobe_documents(path, illustrator_app=None):
     time.sleep(0.5)
 
 
+def variable_jobs(snapshot, counts=None):
+    pages = parse_variable_pages(snapshot, counts)
+    result = []
+    for target in sorted(pages, key=pages.get):
+        match = re.fullmatch(r"(?:P(\d+)_)?(Print_.+_\d+)", target, re.I)
+        product, layer = match.groups()
+        result.append({
+            "prod_idx": product or "1",
+            "layer_name": layer,
+            "artboard_target": target,
+            "suffix": get_layer_suffix(layer),
+            "variable": True,
+        })
+    return result
+
+
 def run_illustrator_split(source_file_path, order_number, output_folder, order_payload_path=None):
     """מבצע פיצול חכם לפי מוצרים (1, 2...) ולפי שכבות הדפסה"""
-    files_created = []
     pythoncom.CoInitialize()
     print(f"Opening Master File: {os.path.basename(source_file_path)}")
+    payload_pre = {}
+    if order_payload_path:
+        with open(order_payload_path, encoding="utf-8-sig") as f:
+            payload_pre = json.load(f)
+    front_print_2pocket = payload_pre.get("front_print_2pocket") or payload_pre.get("frontPrint2Pocket") or False
     master_doc, app = open_illustrator_document(source_file_path)
     try:
         master_doc.Activate()
         app.DoJavaScript(JSX_NORMALIZE_PRINT_PRODUCTS)
-    except Exception:
+        snapshot = app.DoJavaScript(JSX_VARIABLE_PAGES + "\nvariablePages(app.activeDocument);")
+        job_list = variable_jobs(snapshot, payload_pre.get("variable_counts"))
+        _append_standard_jobs(master_doc, job_list, front_print_2pocket)
+    finally:
         master_doc.Close(2)
-        raise
-    # --- טעינת דגל הדפס קידמי 2Pocket (מהפיילוד) ---
-    front_print_2pocket = False
-    if order_payload_path and os.path.exists(order_payload_path):
-        try:
-            with open(order_payload_path, "r", encoding="utf-8") as f:
-                payload_pre = json.load(f)
-            front_print_2pocket = payload_pre.get("front_print_2pocket") or payload_pre.get("frontPrint2Pocket") or False
-        except Exception:
-            pass
+    if not job_list:
+        raise IncompletePrintError("לא נמצאו שכבות הדפסה עם תוכן בקובץ המקור")
+    return _export_print_jobs(source_file_path, order_number, output_folder, app, job_list, payload_pre)
 
-    # --- שלב 1: מיפוי וסינון המשימות (Jobs) ---
-    job_list = []
+
+def _append_standard_jobs(master_doc, job_list, front_print_2pocket):
     for main_layer in master_doc.Layers:
         prod_idx = main_layer.Name.strip()
         if not prod_idx.isdigit():
@@ -1223,6 +1241,8 @@ def run_illustrator_split(source_file_path, order_number, output_folder, order_p
         for sub_layer in main_layer.Layers:
             if not sub_layer.Name.lower().startswith("print"):
                 continue
+            if re.fullmatch(r"Print_(Front|Back|Right_Sleeve|Left_Sleeve)_\d+", sub_layer.Name, re.I):
+                continue  # already inventoried and validated in Illustrator
             if sub_layer.PageItems.Count == 0:
                 print(f"Skipping empty layer: Product {prod_idx} - {sub_layer.Name}")
                 continue
@@ -1298,36 +1318,25 @@ def run_illustrator_split(source_file_path, order_number, output_folder, order_p
                 "artboard_target": target_artboard,
                 "suffix": suffix
             })
-    master_doc.Close(2)
-    if not job_list:
-        print("No valid print jobs found (Skipped empty layers/missing artboards).")
-        return []
-    # --- רשימת "הדפס לבן" ו־item_quantities מהשרת – נקרא מקובץ שהשרת שולח (order_payload_path) ---
-    white_print_locations = []
-    quantity_map = {}  # (product, suffix) -> quantity
-    if order_payload_path and os.path.exists(order_payload_path):
-        try:
-            with open(order_payload_path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
-            white_print_locations = payload.get("white_print_locations") or []
-            if not isinstance(white_print_locations, list):
-                white_print_locations = []
-            item_quantities = payload.get("item_quantities") or []
-            if not isinstance(item_quantities, list):
-                item_quantities = []
-            quantity_map = build_quantity_map(item_quantities, job_list)
-            print(f"   [דיבוג] נטען מ־payload: {len(white_print_locations)} מיקומי הדפס לבן, {len(quantity_map)} כמויות")
-        except Exception as e:
-            print(f"   [דיבוג] שגיאה בקריאת payload: {e}")
-    else:
-        if order_payload_path:
-            print(f"   [דיבוג] קובץ payload לא נמצא: {order_payload_path}")
-        else:
-            print(f"   [דיבוג] לא הועבר נתיב payload – זיהוי אוטומטי")
+
+
+def _export_print_jobs(source_file_path, order_number, output_folder, app, job_list, payload, only=None):
+    files_created = []
+    white_print_locations = payload.get("white_print_locations") or []
+    if not isinstance(white_print_locations, list):
+        white_print_locations = []
+    quantity_map = build_quantity_map(payload.get("item_quantities"), job_list)
     # --- שלב 2: ביצוע המשימות ---
     last_4 = str(order_number)[-4:]
     failed_jobs = []
-    for job in job_list:
+    # Each retry opens a fresh copy of the source. A successful job is never repeated.
+    outputs = [(job["prod_idx"], job["suffix"]) for job in job_list]
+    if len(outputs) != len(set(outputs)):
+        raise IncompletePrintError("שתי שכבות הדפסה מיועדות לאותו שם קובץ")
+    pending = deque((job, 1) for job in job_list
+                    if only is None or (job["prod_idx"], job["suffix"]) in only)
+    while pending:
+        job, attempt = pending.popleft()
         work_doc = None
         print(f">> Processing Product {job['prod_idx']}: {job['layer_name']} ({job['suffix']})")
         base_name = f"{last_4}_{job['suffix']}"
@@ -1417,17 +1426,26 @@ def run_illustrator_split(source_file_path, order_number, output_folder, order_p
                 except Exception as e:
                     print(f"   > אזהרה: שינוי A4 לרוחב נכשל: {e}")
             document_to_save, work_doc = work_doc, None
-            save_pdf(document_to_save, editable_pdf_path, app=app)
+            pages = {job["artboard_target"]: 1} if job.get("variable") else None
+            save_pdf(document_to_save, editable_pdf_path, app=app, print_pages=pages)
             files_created.append({
                 "path": editable_pdf_path,
                 "output_path": final_pdf_path,
+                "job": job,
                 "prod_idx": str(job["prod_idx"]),
                 "suffix": job["suffix"],
             })
+            if attempt > 1:
+                print_log.info("Illustrator | %s | הושלם בניסיון %s", job["layer_name"], attempt)
             print(f"   > Created editable copy: {editable_pdf_path}")
         except Exception as e:
+            print_log.warning("Illustrator | %s | ניסיון %s | %s", job["layer_name"], attempt, e)
             print(f"Error processing job: {e}")
-            failed_jobs.append(f"{job['prod_idx']}:{job['suffix']} ({e})")
+            if attempt < 3:
+                pending.append((job, attempt + 1))
+                print(f"Retrying {job['layer_name']} ({attempt + 1}/3)")
+            else:
+                failed_jobs.append(job["artboard_target"])
             try:
                 if work_doc is not None:
                     work_doc.Close(2)
@@ -1436,10 +1454,46 @@ def run_illustrator_split(source_file_path, order_number, output_folder, order_p
             try: os.remove(temp_work_path)
             except: pass
     if failed_jobs:
-        raise RuntimeError(
-            "One or more print files failed: " + "; ".join(failed_jobs)
-        )
+        raise IncompletePrintError("יצירת קובצי ההדפס נכשלה – " + ", ".join(failed_jobs))
     return files_created
+
+
+def _missing_output(path):
+    try:
+        return not Path(path).stat().st_size
+    except FileNotFoundError:
+        return True
+
+
+def complete_print_outputs(generated, input_file, order_id, output_base, payload, contract_px, thickness_map):
+    # Reconcile the folder too: a file can disappear after Adobe reported a successful save.
+    editable = {(e["prod_idx"], e["suffix"]) for e in generated if _missing_output(e["path"])}
+    if editable:
+        print_log.warning("חסרים קובצי עריכה, משלים %s", sorted(editable))
+        _export_print_jobs(input_file, order_id, output_base, None, [e["job"] for e in generated],
+                           payload, only=editable)
+    missing = [e for e in generated if _missing_output(e["output_path"])]
+    if missing:
+        print_log.warning("חסרים קובצי דפוס, משלים %s", [e["suffix"] for e in missing])
+        run_photoshop_processing(missing, contract_px, thickness_map)
+    verify_print_outputs(generated)
+    if editable or missing:
+        print_log.info("הקבצים החסרים הושלמו")
+
+
+def verify_print_outputs(generated):
+    missing = []
+    for entry in generated:
+        for field in ("path", "output_path"):
+            path = Path(entry[field])
+            if _missing_output(path):
+                missing.append(f"Editable/{path.name}" if field == "path" else path.name)
+    if missing:
+        raise IncompletePrintError("קובצי הדפסה חסרים או ריקים – " + ", ".join(missing))
+    print_log.info("אומתו %s קובצי עריכה ו-%s קובצי דפוס", len(generated), len(generated))
+    print(f"Verified {len(generated)} editable files and {len(generated)} DTF files")
+
+
 def run_photoshop_processing(files_list, default_contract_px, thickness_map=None):
     pythoncom.CoInitialize()
     max_attempts = 5
@@ -1456,7 +1510,9 @@ def run_photoshop_processing(files_list, default_contract_px, thickness_map=None
                 raise RuntimeError("Could not connect to Photoshop for DTF processing") from e
     thickness_map = thickness_map or {}
     failures = []
-    for entry in files_list:
+    pending = deque((entry, 1) for entry in files_list)
+    while pending:
+        entry, attempt = pending.popleft()
         if isinstance(entry, dict):
             source_path = entry["path"]
             output_path = entry.get("output_path", source_path)
@@ -1468,12 +1524,22 @@ def run_photoshop_processing(files_list, default_contract_px, thickness_map=None
             contract_px = default_contract_px
         print(f"Sending to Photoshop: {os.path.basename(source_path)} ({contract_px}px)")
         try:
+            if attempt > 1:
+                time.sleep(0.5 * attempt)
+                ps = win32com.client.Dispatch("Photoshop.Application")
             export_dtf_pdf(ps, JSX_PS_TEMPLATE, source_path, output_path, contract_px)
+            if attempt > 1:
+                print_log.info("Photoshop | %s | הושלם בניסיון %s", os.path.basename(output_path), attempt)
             print(f"✅ Photoshop saved: {os.path.basename(output_path)}")
         except Exception as error:
-            failures.append(f"{os.path.basename(output_path)} ({error})")
+            print_log.warning("Photoshop | %s | ניסיון %s | %s", os.path.basename(output_path), attempt, error)
+            print(f"Photoshop export failed: {error}")
+            if attempt < 3:
+                pending.append((entry, attempt + 1))
+            else:
+                failures.append(os.path.basename(output_path))
     if failures:
-        raise RuntimeError("Photoshop could not prepare DTF files: " + "; ".join(failures))
+        raise IncompletePrintError("הכנת הקבצים בפוטושופ נכשלה – " + ", ".join(failures))
 # ========================================================
 class _NumOrderSidebarError(RuntimeError):
     pass
@@ -1622,10 +1688,20 @@ def prepare_print(input_file, order_id, thickness="2px", order_payload_path=None
     if generated:
         print("Step 2: Photoshop Processing...")
         run_photoshop_processing(generated, contract_px, thickness_map)
+        complete_print_outputs(generated, input_file, order_id, output_base, payload, contract_px, thickness_map)
 
 
 if __name__ == "__main__":
     if not 3 <= len(sys.argv) <= 5:
         sys.exit("Usage: prepare_print.py <input_file> <order_id> [thickness] [order_payload_path]")
-    prepare_print(*sys.argv[1:])
+    start_print_log(sys.argv[2], "הכנה לדפוס")
+    try:
+        prepare_print(*sys.argv[1:])
+    except IncompletePrintError as error:
+        print_log.error("%s", error)
+        print(f"PRINT_ERROR: {error}", flush=True)
+        sys.exit(1)
+    except Exception as error:
+        print_log.error("%s", error)
+        raise
     print("Done.")

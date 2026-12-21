@@ -2,6 +2,8 @@
 from __future__ import annotations
 import win32com.client
 import os
+import math
+import logging
 import uuid
 import time
 import json
@@ -839,6 +841,146 @@ VARIABLE_SIDE_BASE = {
     "left_sleeve": {"layer": "Print_Left_Sleeve", "artboard": "Print_Sleeves", "prefix": "LS"},
 }
 
+# One snapshot inside Illustrator avoids partial COM enumeration. Include both
+# sides of each pair so even an empty layer or an orphan artboard is reported.
+JSX_VARIABLE_PAGES = r"""
+function variablePages(doc) {
+    var layers = {}, pages = {}, names = [], result = ["OK"];
+    var variable = /^Print_(Front|Back|Right_Sleeve|Left_Sleeve)_\d+$/i;
+    function remember(key) {
+        if (!layers[key] && !pages[key]) names.push(key);
+    }
+    function scan(container, prefix) {
+        for (var i = 0; i < container.layers.length; i++) {
+            var layer = container.layers[i], name = layer.name;
+            if (container === doc && /^\d+$/.test(name)) {
+                scan(layer, name === "1" ? "" : "P" + name + "_");
+            } else if (variable.test(name)) {
+                var key = prefix + name;
+                remember(key);
+                if (layers[key]) throw new Error("Duplicate print layer: " + key);
+                layers[key] = layer;
+            }
+        }
+    }
+    function hasArtwork(layer, r) {
+        if (!layer.visible || layer.printable === false) return false;
+        for (var i = 0; i < layer.pageItems.length; i++) {
+            var item = layer.pageItems[i];
+            if (item.hidden || item.guides || item.opacity === 0 || /_Box_/.test(item.name)) continue;
+            var b = item.visibleBounds;
+            if (Math.min(b[2],r[2]) > Math.max(b[0],r[0]) &&
+                Math.min(b[1],r[1]) > Math.max(b[3],r[3])) return true;
+        }
+        for (var j = 0; j < layer.layers.length; j++) {
+            if (hasArtwork(layer.layers[j], r)) return true;
+        }
+        return false;
+    }
+    scan(doc, "");
+    for (var i = 0; i < doc.artboards.length; i++) {
+        var key = doc.artboards[i].name;
+        if (!variable.test(key.replace(/^P\d+_/, ""))) continue;
+        remember(key);
+        if (pages[key]) throw new Error("Duplicate print artboard: " + key);
+        pages[key] = i + 1;
+    }
+    for (var j = 0; j < names.length; j++) {
+        var key = names[j], page = pages[key], layer = layers[key];
+        result.push(key + ":" + (page && layer &&
+            hasArtwork(layer, doc.artboards[page-1].artboardRect) ? page : 0));
+    }
+    return result.join("|");
+}
+"""
+
+
+print_log = logging.getLogger("auto_print")
+print_log.addHandler(logging.NullHandler())
+
+
+def start_print_log(order_id, stage):
+    """One UTF-8 log per order across the two Python processes."""
+    slug = re.sub(r"[^\w-]", "_", str(order_id))[:80] or "unknown"
+    path = Path(__file__).resolve().parent / "logs" / f"order_{slug}.log"
+    try:
+        path.parent.mkdir(exist_ok=True)
+        handler = logging.FileHandler(path, encoding="utf-8")
+    except OSError as error:
+        print(f"Cannot open print log: {error}")
+        return
+    for previous in list(print_log.handlers):
+        if isinstance(previous, logging.FileHandler):
+            print_log.removeHandler(previous)
+            previous.close()
+    handler.setFormatter(logging.Formatter("%(asctime)s | " + stage + " | %(levelname)s | %(message)s"))
+    print_log.setLevel(logging.INFO)
+    print_log.addHandler(handler)
+    print_log.info("התחלת עבודה בהזמנה %s", slug)
+    print(f"Print log: {path}")
+
+
+class IncompletePrintError(RuntimeError):
+    pass
+
+
+def expected_variable_counts(product):
+    return {cfg["layer"]: len(product[side]["variants"])
+            for side, cfg in VARIABLE_SIDE_BASE.items()
+            if (product.get(side) or {}).get("variable_print")}
+
+
+def read_variable_pages(snapshot):
+    fields = str(snapshot).split("|")
+    if fields[0] != "OK":
+        raise IncompletePrintError("לא ניתן לאמת את שכבות ההדפסה באילוסטרייטור")
+    pages = {}
+    for field in fields[1:]:
+        name, page = field.split(":")
+        base, number = name.rsplit("_", 1)
+        if int(number) < 1 or name in pages:
+            raise IncompletePrintError(f"מספר הדפס לא תקין או כפול – {name}")
+        pages[name] = int(page)
+    return pages
+
+
+def parse_variable_pages(snapshot, counts=None):
+    pages = read_variable_pages(snapshot)
+    totals = dict(counts or {})
+    for name in pages:
+        base, number = name.rsplit("_", 1)
+        totals[base] = max(totals.get(base, 0), int(number))
+    # A mistyped large layer number must not allocate a list of that size.
+    missing = []
+    for base, n in totals.items():
+        for i in range(1, n + 1):
+            name = f"{base}_{i}"
+            if not pages.get(name):
+                missing.append(name)
+                if len(missing) == 100:
+                    missing.append("…")
+                    break
+        if len(missing) > 100:
+            break
+    if missing:
+        raise IncompletePrintError("הדפסים חסרים או ריקים בקובץ המקור – " + ", ".join(missing))
+    return pages
+
+
+def validate_print_pages(pdf, pages):
+    import fitz
+    missing = []
+    for name, number in pages.items():
+        if 1 <= number <= pdf.page_count:
+            page = pdf[number - 1]
+            if any(kind != "ignore-text" and page.rect.intersects(fitz.Rect(bounds))
+                   for kind, bounds in page.get_bboxlog()):
+                continue
+        missing.append(name)
+    if missing:
+        raise IncompletePrintError("עמודי הדפס חסרים או ריקים ב-PDF – " + ", ".join(missing))
+
+
 # פריסת ארטבורדים להדפס משתנה – רשת עם מרווחים, ללא חפיפות
 VARIABLE_PRINT_COLS = 5
 VARIABLE_PRINT_GAP_MIN = 150
@@ -852,14 +994,9 @@ def variable_grid_columns(count: int) -> int:
         return 1
     if count <= 5:
         return count
-    rows_at_max = (count + VARIABLE_PRINT_MAX_COLS - 1) // VARIABLE_PRINT_MAX_COLS
-    if rows_at_max <= VARIABLE_PRINT_MAX_ROWS:
-        return min(VARIABLE_PRINT_MAX_COLS, count)
-    for cols in range(5, VARIABLE_PRINT_MAX_COLS + 1):
-        rows = (count + cols - 1) // cols
-        if rows <= VARIABLE_PRINT_MAX_ROWS:
-            return cols
-    return VARIABLE_PRINT_MAX_COLS
+    # Keep long batches away from the right edge of Illustrator's canvas.
+    columns = max(VARIABLE_PRINT_COLS, math.ceil(math.sqrt(count)), math.ceil(count / VARIABLE_PRINT_MAX_ROWS))
+    return min(VARIABLE_PRINT_MAX_COLS, columns)
 
 
 def activate_document(app, doc_name: str) -> bool:
@@ -1122,26 +1259,6 @@ def ensure_variable_print_slot(
             nl.zOrder(ZOrderMethod.BRINGTOFRONT);
             return nl;
         }}
-        function addArtboardSafe(rect, abW, abH, gapX, gapY) {{
-            var r = [rect[0], rect[1], rect[2], rect[3]];
-            if ((r[2] - r[0]) < 1 || (r[1] - r[3]) < 1) return null;
-            var tries = [
-                r,
-                [r[0], r[1] - (abH + gapY), r[2], r[3] - (abH + gapY)],
-                [r[0] + (r[2] - r[0]) + gapMin, r[1], r[2] + (r[2] - r[0]) + gapMin, r[3]]
-            ];
-            for (var ti = 0; ti < tries.length; ti++) {{
-                var t = tries[ti];
-                try {{ return doc.artboards.add(t); }} catch(e1) {{
-                    try {{
-                        var ab = doc.artboards.add();
-                        ab.artboardRect = t;
-                        return ab;
-                    }} catch(e2) {{}}
-                }}
-            }}
-            return null;
-        }}
         function hasPlacementBox(item) {{
             var n = item.name || "";
             if (n.indexOf("_Box_") !== -1) return true;
@@ -1180,100 +1297,60 @@ def ensure_variable_print_slot(
                 dup.translate(dx, dy);
             }}
         }}
-        function boundsOfAllArtboards() {{
-            var left = 1e15, top = -1e15, right = -1e15, bottom = 1e15;
-            for (var bi = 0; bi < doc.artboards.length; bi++) {{
-                var r = doc.artboards[bi].artboardRect;
-                if (r[0] < left) left = r[0];
-                if (r[1] > top) top = r[1];
-                if (r[2] > right) right = r[2];
-                if (r[3] < bottom) bottom = r[3];
+        function gridRect(w, h) {{
+            // Compute the same layout for each call using only the other sides
+            // and the simulation. Numbered pages of this side are already placed.
+            var occupied = [], right = -Infinity, top = -Infinity;
+            var limit = 7200;
+            var dx = w + Math.max(gapMin, Math.round(w * 0.08));
+            var dy = h + Math.max(gapMin, Math.round(h * 0.08));
+            for (var i = 0; i < doc.artboards.length; i++) {{
+                var ab = doc.artboards[i];
+                if (ab.name === baseAbName || ab.name.indexOf(abPrefix + "_") === 0) continue;
+                var r = ab.artboardRect;
+                occupied.push(r);
+                right = Math.max(right, r[2]);
+                top = Math.max(top, r[1]);
             }}
-            return {{ left: left, top: top, right: right, bottom: bottom }};
-        }}
-        function isPrintGridArtboardName(nm) {{
-            if (!nm) return false;
-            if (nm === baseLayerName || nm === baseAbName) return true;
-            var prefix = abPrefix + "_";
-            if (nm.indexOf(prefix) === 0) {{
-                var rest = nm.substring(prefix.length);
-                return rest.length > 0 && !isNaN(parseInt(rest, 10));
+            var left = right + dx - w;
+            var height = (Math.ceil(total / cols) - 1) * dy + h;
+            top = Math.max(top, height - limit);
+            if (occupied.length && left + (cols - 1) * dx + w <= limit && top <= limit) {{
+                var x = left + ((slotIdx - 1) % cols) * dx;
+                var y = top - Math.floor((slotIdx - 1) / cols) * dy;
+                return [x, y, x + w, y - h];
             }}
-            return false;
-        }}
-        function boundsOfProductArtboards() {{
-            var left = 1e15, top = -1e15, right = -1e15, bottom = 1e15;
-            var found = false;
-            for (var bi = 0; bi < doc.artboards.length; bi++) {{
-                var nm = doc.artboards[bi].name || "";
-                if (isPrintGridArtboardName(nm)) continue;
-                var r = doc.artboards[bi].artboardRect;
-                found = true;
-                if (r[0] < left) left = r[0];
-                if (r[1] > top) top = r[1];
-                if (r[2] > right) right = r[2];
-                if (r[3] < bottom) bottom = r[3];
+            // Use all four quadrants for larger batches, leaving the product
+            // in place. Never shrink the artwork to fit a batch.
+            var free = 0;
+            for (var y = limit; y - h >= -limit; y -= dy) {{
+                for (var x = -limit; x + w <= limit; x += dx) {{
+                    var blocked = false;
+                    for (var j = 0; j < occupied.length; j++) {{
+                        var b = occupied[j];
+                        if (x + dx > b[0] && x < b[2] + dx - w &&
+                            y - dy < b[1] && y > b[3] - dy + h) {{
+                            blocked = true;
+                            break;
+                        }}
+                    }}
+                    if (!blocked && ++free === slotIdx) return [x, y, x + w, y - h];
+                }}
             }}
-            if (!found) return boundsOfAllArtboards();
-            return {{ left: left, top: top, right: right, bottom: bottom }};
-        }}
-        function slotRectFromSlot1(slot1Rect, w, h, gapX, gapY, columns, index1Based) {{
-            var idx = index1Based - 1;
-            var col = idx % columns;
-            var row = Math.floor(idx / columns);
-            var left = slot1Rect[0] + col * (w + gapX);
-            var top = slot1Rect[1] - row * (h + gapY);
-            return [left, top, left + w, top - h];
-        }}
-        function findPlacementBoxItem(layer) {{
-            if (!layer || !layer.pageItems) return null;
-            for (var pi = 0; pi < layer.pageItems.length; pi++) {{
-                var it = layer.pageItems[pi];
-                if (hasPlacementBox(it)) return it;
-            }}
-            return null;
-        }}
-        function cellMetrics(srcLayer, s1, slotIdx, columns, gapMin) {{
-            var w = s1[2] - s1[0];
-            var h = s1[1] - s1[3];
-            var abW = (AB_W > 0) ? AB_W : w;
-            var abH = (AB_H > 0) ? AB_H : h;
-            var ox = s1[0], oy = s1[1];
-            if (abW < 1) abW = w;
-            if (abH < 1) abH = h;
-            var gapX = Math.max(gapMin, Math.round(abW * 0.08));
-            var gapY = Math.max(gapMin, Math.round(abH * 0.08));
-            var maxRowsBand = {int(VARIABLE_PRINT_MAX_ROWS)};
-            var idx = slotIdx - 1;
-            var col = idx % columns;
-            var row = Math.floor(idx / columns);
-            var rowBand = Math.floor(row / maxRowsBand);
-            var rowInBand = row % maxRowsBand;
-            var bandW = columns * (abW + gapX);
-            var oxBand = ox + rowBand * (bandW + gapMin * 2);
-            var cellLeft = oxBand + col * (abW + gapX);
-            var cellTop = oy - rowInBand * (abH + gapY);
-            var c1x = ox + abW / 2;
-            var c1y = oy - abH / 2;
-            var cx = cellLeft + abW / 2;
-            var cy = cellTop - abH / 2;
-            return {{
-                cellW: abW,
-                cellH: abH,
-                dx: cx - c1x,
-                dy: cy - c1y,
-                rect: [cellLeft, cellTop, cellLeft + abW, cellTop - abH]
-            }};
+            throw new Error("No free canvas area for " + slotAbName);
         }}
 
         app.executeMenuCommand("unlockAll");
-        if (findLayerByName(doc, slotLayerName)) return 1;
+        var existingLayer = findLayerByName(doc, slotLayerName);
+        var existingAb = null;
+        try {{ existingAb = doc.artboards.getByName(slotAbName); }} catch(e) {{}}
+        if (existingLayer && (existingAb || (layersOnly && slotIdx > 1))) return 1;
 
         if (slotIdx === 1) {{
-            var baseLayer = findLayerByName(doc, baseLayerName);
+            var baseLayer = existingLayer || findLayerByName(doc, baseLayerName);
             if (!baseLayer) return 0;
-            var srcAb = null;
-            try {{ srcAb = doc.artboards.getByName(baseAbName); }} catch(e) {{ return 0; }}
+            var srcAb = existingAb;
+            if (!srcAb) try {{ srcAb = doc.artboards.getByName(baseAbName); }} catch(e) {{ return 0; }}
             if (!srcAb) return 0;
             baseLayer.locked = false;
             baseLayer.visible = true;
@@ -1290,32 +1367,15 @@ def ensure_variable_print_slot(
             }}
             if (abW < 1) abW = 595.28;
             if (abH < 1) abH = 841.89;
-            var gapX = Math.max(gapMin, Math.round(abW * 0.08));
-            var gapY = Math.max(gapMin, Math.round(abH * 0.08));
             var targetRect = origRect;
-            if (total > 5 && !layersOnly && REPOSITION) {{
-                var bb = boundsOfProductArtboards();
-                var anchorLeft = bb.right + gapX;
-                var anchorTop = bb.top;
-                targetRect = slotRectFromSlot1(
-                    [anchorLeft, anchorTop, anchorLeft + abW, anchorTop - abH],
-                    abW, abH, gapX, gapY, cols, 1
-                );
-                translateLayerContents(baseLayer, targetRect[0] - origRect[0], targetRect[1] - origRect[1]);
-            }} else if (total > 5 && layersOnly && REPOSITION) {{
-                var bb2 = boundsOfProductArtboards();
-                var anchorLeft2 = bb2.right + gapX;
-                var anchorTop2 = bb2.top;
-                targetRect = slotRectFromSlot1(
-                    [anchorLeft2, anchorTop2, anchorLeft2 + abW, anchorTop2 - abH],
-                    abW, abH, gapX, gapY, cols, 1
-                );
-                translateLayerContents(baseLayer, targetRect[0] - origRect[0], targetRect[1] - origRect[1]);
+            if (total > 1 && !layersOnly && REPOSITION) {{
+                targetRect = gridRect(abW, abH);
             }} else if (AB_W > 0 && AB_H > 0 && !layersOnly) {{
                 targetRect = [origRect[0], origRect[1], origRect[0] + abW, origRect[1] - abH];
             }}
             if (!layersOnly) {{
                 srcAb.artboardRect = targetRect;
+                translateLayerContents(baseLayer, targetRect[0] - origRect[0], targetRect[1] - origRect[1]);
             }}
             srcAb.name = slotAbName;
             baseLayer.name = slotLayerName;
@@ -1327,27 +1387,30 @@ def ensure_variable_print_slot(
         try {{ srcAb1 = doc.artboards.getByName(abPrefix + "_1"); }} catch(e) {{ return 0; }}
         if (!srcLayer || !srcAb1) return 0;
         var s1 = srcAb1.artboardRect;
-        var m = cellMetrics(srcLayer, s1, slotIdx, cols, gapMin);
-        if (!layersOnly) {{
-            var gapX2 = Math.max(gapMin, Math.round(m.cellW * 0.08));
-            var gapY2 = Math.max(gapMin, Math.round(m.cellH * 0.08));
-            var newAb = addArtboardSafe(m.rect, m.cellW, m.cellH, gapX2, gapY2);
-            if (!newAb) return "ab_fail:" + slotIdx;
-            newAb.name = slotAbName;
+        var rect = existingAb ? existingAb.artboardRect : gridRect(AB_W || s1[2] - s1[0], AB_H || s1[1] - s1[3]);
+        if (!layersOnly && !existingAb) {{
+            // A neighbouring cell belongs to another variant. Never use it as a fallback.
+            var newAb = doc.artboards.add(rect);
+            try {{ newAb.name = slotAbName; }}
+            catch(e) {{ newAb.remove(); throw e; }}
         }}
-        var printHost = getPrintLayerContainer(srcLayer);
-        addPrintLayer(printHost, slotLayerName);
+        if (!existingLayer) {{
+            var printHost = getPrintLayerContainer(srcLayer);
+            var newLayer = addPrintLayer(printHost, slotLayerName);
+            // Imported images use the garment's size guides. Copy them before
+            // smartPos can change the first page's orientation or dimensions.
+            if (!AB_W && !AB_H) {{
+                try {{ duplicateBoxes(srcLayer, newLayer, rect[0] - s1[0], rect[1] - s1[1]); }}
+                catch(e) {{ newLayer.remove(); throw e; }}
+            }}
+        }}
         return "1";
     }})();
     """
     try:
-        raw = str(app.DoJavaScript(jsx)).strip()
-        if raw == "1":
-            return True
-        if raw.startswith("ab_fail:"):
-            print(f"   > Slot {slot_idx}: artboard create failed at grid position")
-        return False
+        return str(app.DoJavaScript(jsx)).strip() == "1"
     except Exception as e:
+        print_log.warning("%s page %s: %s", side, slot_idx, e)
         print(f"   > JSX warning (slot {slot_idx}): {e}")
         return False
 
@@ -2021,15 +2084,12 @@ def place_variable_template_variant(
     center_js = "true" if center_on_artboard else "false"
     safe_tpl_doc = json.dumps(template_doc_name or "")
     keep_tpl_js = "true" if keep_template_open else "false"
-    tpl_base = os.path.splitext(os.path.basename(template_path))[0]
-    safe_tpl_base = json.dumps(tpl_base)
     snap_js = json.dumps(text_snapshot or {}, ensure_ascii=False)
     jsx = f"""
     #target illustrator
     (function() {{
         var TEMPLATE_PATH = "{safe_tpl}";
         var TEMPLATE_DOC_NAME = {safe_tpl_doc};
-        var TEMPLATE_BASE = {safe_tpl_base};
         var KEEP_TEMPLATE_OPEN = {keep_tpl_js};
         var TEXT_SNAPSHOT = {snap_js};
         var PRODUCT_DOC_NAME = "{safe_doc}";
@@ -2151,10 +2211,11 @@ def place_variable_template_variant(
             var placed = null;
             if (isRaster) {{
                 try {{
-                    placed = hostLayer.placedItems.add();
-                    placed.file = file;
+                    placed = hostLayer.groupItems.add();
                     placed.name = name;
-                    try {{ placed.embed(); }} catch(e) {{}}
+                    var linked = placed.placedItems.add();
+                    linked.file = file;
+                    linked.embed();
                 }} catch(e) {{
                     placed = null;
                 }}
@@ -2512,33 +2573,7 @@ def place_variable_template_variant(
                 try {{ it.remove(); }} catch(e) {{}}
             }}
         }}
-        function ensureSinglePrintOnLayer(layer, keepName) {{
-            if (!layer || !layer.pageItems) return;
-            var nonBox = [];
-            for (var i = 0; i < layer.pageItems.length; i++) {{
-                try {{
-                    var it = layer.pageItems[i];
-                    if (!it) continue;
-                    if ((it.name || "").indexOf("_Box_") !== -1) continue;
-                    nonBox.push(it);
-                }} catch(e) {{}}
-            }}
-            if (nonBox.length <= 1) {{
-                if (nonBox.length === 1) nonBox[0].name = keepName;
-                return;
-            }}
-            var keeper = null;
-            for (var k = 0; k < nonBox.length; k++) {{
-                if (nonBox[k].name === keepName) {{ keeper = nonBox[k]; break; }}
-            }}
-            if (!keeper) keeper = nonBox[nonBox.length - 1];
-            for (var j = 0; j < nonBox.length; j++) {{
-                if (nonBox[j] !== keeper) {{
-                    try {{ nonBox[j].remove(); }} catch(e) {{}}
-                }}
-            }}
-            keeper.name = keepName;
-        }}
+
         function makePrintColor(r, g, b) {{
             try {{
                 if (app.activeDocument.documentColorSpace == DocumentColorSpace.CMYK) {{
@@ -2761,18 +2796,6 @@ def place_variable_template_variant(
             }}
             return null;
         }}
-        function closeStrayTemplateDocs() {{
-            for (var i = app.documents.length - 1; i >= 0; i--) {{
-                try {{
-                    var dn = app.documents[i].name;
-                    if (dn === PRODUCT_DOC_NAME) continue;
-                    if (TEMPLATE_DOC_NAME && dn === TEMPLATE_DOC_NAME) continue;
-                    if (dn.indexOf(TEMPLATE_BASE) === 0) {{
-                        app.documents[i].close(SaveOptions.DONOTSAVECHANGES);
-                    }}
-                }} catch(e) {{}}
-            }}
-        }}
         function restoreTextSnapshot(doc) {{
             for (var k in TEXT_SNAPSHOT) {{
                 if (!TEXT_SNAPSHOT.hasOwnProperty(k)) continue;
@@ -2786,15 +2809,6 @@ def place_variable_template_variant(
         }}
 
         var prodDoc = findProductDoc(PRODUCT_DOC_NAME);
-        if (!prodDoc) {{
-            for (var di = 0; di < app.documents.length; di++) {{
-                var dn = app.documents[di].name;
-                if (dn === PRODUCT_DOC_NAME || dn.indexOf(PRODUCT_DOC_NAME.replace(".ai", "")) !== -1) {{
-                    prodDoc = app.documents[di];
-                    break;
-                }}
-            }}
-        }}
         if (!prodDoc) return -1;
 
         app.activeDocument = prodDoc;
@@ -2803,240 +2817,175 @@ def place_variable_template_variant(
             tplDoc = findProductDoc(TEMPLATE_DOC_NAME);
             if (!tplDoc) return -7;
         }} else {{
-            closeStrayTemplateDocs();
             tplDoc = app.open(new File(TEMPLATE_PATH));
         }}
         if (!tplDoc) return -7;
-        app.activeDocument = tplDoc;
-        app.executeMenuCommand("unlockAll");
-
-        var tplAbIdx = tplDoc.artboards.getActiveArtboardIndex();
-        var tplAb = tplDoc.artboards[tplAbIdx].artboardRect;
-        var tplW = tplAb[2] - tplAb[0];
-        var tplH = tplAb[1] - tplAb[3];
-
-        restoreTextSnapshot(tplDoc);
-
-        var textKeys = [];
-        var hasOverrides = false;
-        for (var tk in TEXT_OVERRIDES) {{
-            if (!TEXT_OVERRIDES.hasOwnProperty(tk)) continue;
-            hasOverrides = true;
-            var tf = findTextFrameForOverride(tplDoc, tk);
-            if (tf && tf.typename === "TextFrame") {{
-                setTextPreserveStyle(tf, TEXT_OVERRIDES[tk]);
-                textKeys.push(tf.name || tk);
-            }}
-        }}
-        if (SHARED_TEMPLATE && hasOverrides) {{
-            removeUnusedNamedTexts(tplDoc, TEXT_OVERRIDES);
-        }}
-        for (var ik in IMAGE_FILES) {{
-            if (IMAGE_FILES.hasOwnProperty(ik)) {{
-                var asRaster = IMAGE_RASTER[ik] === true;
-                replaceNamedImage(tplDoc, ik, IMAGE_FILES[ik], asRaster);
-            }}
-        }}
-        if (OUTLINE_TEXT) {{
-            if (textKeys.length > 0) {{
-                outlineTextKeys(tplDoc, textKeys);
-            }} else if (!hasOverrides) {{
-                outlineAllNamedTexts(tplDoc);
-            }}
-        }}
-
-        var copyRoot = resolveCopyRoot(tplDoc, tplAb);
-        if (!copyRoot) {{
-            tplDoc.close(SaveOptions.DONOTSAVECHANGES);
-            return -2;
-        }}
-        copyRoot.name = GROUP_NAME;
-        var layoutOff = captureArtboardOffset(copyRoot, tplAb);
-
-        if (SIM_ONLY !== true && DO_PRINT_COLOR) {{
-            var pc = makePrintColor(PRINT_R, PRINT_G, PRINT_B);
-            colRecPrint(copyRoot, pc);
-        }}
-
-        tplDoc.selection = null;
-        copyRoot.selected = true;
-        app.executeMenuCommand("copy");
-        if (!KEEP_TEMPLATE_OPEN) {{
-            tplDoc.close(SaveOptions.DONOTSAVECHANGES);
-        }}
-
-        prodDoc = findProductDoc(PRODUCT_DOC_NAME);
-        if (!prodDoc) {{
-            for (var di = 0; di < app.documents.length; di++) {{
-                var dn = app.documents[di].name;
-                if (dn === PRODUCT_DOC_NAME || dn.indexOf(PRODUCT_DOC_NAME.replace(".ai", "")) !== -1) {{
-                    prodDoc = app.documents[di];
-                    break;
-                }}
-            }}
-        }}
-        if (!prodDoc && app.documents.length > 0) prodDoc = app.documents[0];
-        if (!prodDoc) return -1;
-
-        app.activeDocument = prodDoc;
-        app.executeMenuCommand("unlockAll");
-
-        if (SIM_ONLY) {{
-            try {{
-                var simLayerOnly = prodDoc.layers.getByName("Simulation");
-                var sideNameOnly = "Back";
-                if (PREFIX === "F") sideNameOnly = "Front";
-                else if (PREFIX === "RS") sideNameOnly = "Right_Sleeve";
-                else if (PREFIX === "LS") sideNameOnly = "Left_Sleeve";
-                var simTargetOnly = simLayerOnly.layers.getByName("S_Placement_" + sideNameOnly);
-                simLayerOnly.visible = true;
-                simTargetOnly.visible = true;
-                simTargetOnly.locked = false;
-                prodDoc.activeLayer = simTargetOnly;
-                prodDoc.selection = null;
-                app.executeMenuCommand("pasteInPlace");
-                var simOnlyItem = null;
-                if (prodDoc.selection && prodDoc.selection.length > 0) {{
-                    simOnlyItem = prodDoc.selection[0];
-                }}
-                if (!simOnlyItem) return -4;
-                simOnlyItem.hidden = false;
-                placeSimExactFromTemplate(simOnlyItem, layoutOff, tplW, tplH, PREFIX, CATEGORY);
-                if (DO_SIM_COLOR) {{
-                    var scOnly = makePrintColor(SIM_R, SIM_G, SIM_B);
-                    colRecPrint(simOnlyItem, scOnly);
-                }}
-                simOnlyItem.name = "";
-                var simB = simOnlyItem.visibleBounds;
-                return simB[2] - simB[0];
-            }} catch(eSim) {{
-                return -4;
-            }}
-        }}
-
-        var targetLayer = findLayerByName(app.activeDocument, LAYER_NAME);
-        if (!targetLayer) return -3;
-        targetLayer.locked = false;
-        targetLayer.visible = true;
-        prodDoc.activeLayer = targetLayer;
-        prodDoc.selection = null;
-        clearLayerPrintContent(targetLayer);
-        prodDoc.activeLayer = targetLayer;
-        app.executeMenuCommand("pasteInPlace");
-
-        var placed = null;
-        if (prodDoc.selection && prodDoc.selection.length > 0) {{
-            placed = prodDoc.selection[0];
-        }}
-        if (!placed) {{
-            for (var pi = targetLayer.pageItems.length - 1; pi >= 0; pi--) {{
-                var cand = targetLayer.pageItems[pi];
-                var cn = cand.name || "";
-                if (cn.indexOf("_Box_") !== -1) continue;
-                placed = cand;
-                break;
-            }}
-        }}
-        if (!placed) return -4;
-
         try {{
+            return transferArtwork(tplDoc);
+        }} finally {{
+            if (!KEEP_TEMPLATE_OPEN) tplDoc.close(SaveOptions.DONOTSAVECHANGES);
+            prodDoc.activate();
+        }}
+
+        function transferArtwork(tplDoc) {{
+            app.activeDocument = tplDoc;
+            app.executeMenuCommand("unlockAll");
+
+            var tplAbIdx = tplDoc.artboards.getActiveArtboardIndex();
+            var tplAb = tplDoc.artboards[tplAbIdx].artboardRect;
+            var tplW = tplAb[2] - tplAb[0];
+            var tplH = tplAb[1] - tplAb[3];
+
+            restoreTextSnapshot(tplDoc);
+
+            var textKeys = [];
+            var hasOverrides = false;
+            for (var tk in TEXT_OVERRIDES) {{
+                if (!TEXT_OVERRIDES.hasOwnProperty(tk)) continue;
+                hasOverrides = true;
+                var tf = findTextFrameForOverride(tplDoc, tk);
+                if (tf && tf.typename === "TextFrame") {{
+                    setTextPreserveStyle(tf, TEXT_OVERRIDES[tk]);
+                    textKeys.push(tf.name || tk);
+                }} else if (SHARED_TEMPLATE && TEXT_OVERRIDES[tk] !== "") {{
+                    return -9;
+                }}
+            }}
+            if (SHARED_TEMPLATE && hasOverrides) {{
+                removeUnusedNamedTexts(tplDoc, TEXT_OVERRIDES);
+            }}
+            for (var ik in IMAGE_FILES) {{
+                if (IMAGE_FILES.hasOwnProperty(ik)) {{
+                    var asRaster = IMAGE_RASTER[ik] === true;
+                    if (!replaceNamedImage(tplDoc, ik, IMAGE_FILES[ik], asRaster)) return -8;
+                }}
+            }}
+            if (OUTLINE_TEXT) {{
+                if (textKeys.length > 0) {{
+                    outlineTextKeys(tplDoc, textKeys);
+                }} else if (!hasOverrides) {{
+                    outlineAllNamedTexts(tplDoc);
+                }}
+            }}
+
+            var copyRoot = resolveCopyRoot(tplDoc, tplAb);
+            if (!copyRoot) {{
+                return -2;
+            }}
+            copyRoot.name = GROUP_NAME;
+            var layoutOff = captureArtboardOffset(copyRoot, tplAb);
+
+            if (SIM_ONLY !== true && DO_PRINT_COLOR) {{
+                var pc = makePrintColor(PRINT_R, PRINT_G, PRINT_B);
+                colRecPrint(copyRoot, pc);
+            }}
+
+            // Duplicate the exact object into the intended layer while the source is alive.
+            // Clipboard contents and the global selection can change between calls.
+            app.activeDocument = prodDoc;
+            app.executeMenuCommand("unlockAll");
+
+            if (SIM_ONLY) {{
+                try {{
+                    var simLayerOnly = prodDoc.layers.getByName("Simulation");
+                    var sideNameOnly = "Back";
+                    if (PREFIX === "F") sideNameOnly = "Front";
+                    else if (PREFIX === "RS") sideNameOnly = "Right_Sleeve";
+                    else if (PREFIX === "LS") sideNameOnly = "Left_Sleeve";
+                    var simTargetOnly = simLayerOnly.layers.getByName("S_Placement_" + sideNameOnly);
+                    simLayerOnly.visible = true;
+                    simTargetOnly.visible = true;
+                    simTargetOnly.locked = false;
+                    var simOnlyItem = copyRoot.duplicate(simTargetOnly, ElementPlacement.PLACEATEND);
+                    simOnlyItem.hidden = false;
+                    placeSimExactFromTemplate(simOnlyItem, layoutOff, tplW, tplH, PREFIX, CATEGORY);
+                    if (DO_SIM_COLOR) {{
+                        var scOnly = makePrintColor(SIM_R, SIM_G, SIM_B);
+                        colRecPrint(simOnlyItem, scOnly);
+                    }}
+                    simOnlyItem.name = "";
+                    var simB = simOnlyItem.visibleBounds;
+                    return simB[2] - simB[0];
+                }} catch(eSim) {{
+                    return -4;
+                }}
+            }}
+
+            var targetLayer = findLayerByName(app.activeDocument, LAYER_NAME);
+            if (!targetLayer) return -3;
+            targetLayer.locked = false;
+            targetLayer.visible = true;
+            clearLayerPrintContent(targetLayer);
+            var placed = copyRoot.duplicate(targetLayer, ElementPlacement.PLACEATEND);
             placed.name = GROUP_NAME;
             placed.locked = false;
             placed.hidden = false;
-        }} catch(eName) {{
-            placed = null;
-            for (var pi2 = targetLayer.pageItems.length - 1; pi2 >= 0; pi2--) {{
-                try {{
-                    var cand2 = targetLayer.pageItems[pi2];
-                    var cn2 = cand2.name || "";
-                    if (cn2.indexOf("_Box_") !== -1) continue;
-                    placed = cand2;
+            if (placed.layer.name !== LAYER_NAME) return -4;
+
+            var targetAb = null;
+            var abIdx = -1;
+            for (var ai = 0; ai < prodDoc.artboards.length; ai++) {{
+                if (prodDoc.artboards[ai].name === ARTBOARD_NAME) {{
+                    targetAb = prodDoc.artboards[ai];
+                    abIdx = ai;
                     break;
+                }}
+            }}
+            if (!targetAb) return -5;
+
+            if (LAYERS_ONLY) {{
+                var boxSuffix = getSimBoxSuffix(CATEGORY, tplW, tplH);
+                var boxName = PREFIX + "_Box_" + boxSuffix;
+                var box = findNamedItem(targetLayer, boxName);
+                if (!box) {{
+                    try {{ box = targetLayer.pageItems.getByName(boxName); }} catch(e) {{ box = null; }}
+                }}
+                if (!box) return -6;
+                var bb = box.visibleBounds;
+                var boxRect = [bb[0], bb[1], bb[2], bb[3]];
+                placeAtArtboardOffset(placed, boxRect, layoutOff.relL, layoutOff.relT);
+            }} else {{
+                var placeRect;
+                if (abIdx >= 0) prodDoc.artboards.setActiveArtboardIndex(abIdx);
+                placeRect = targetAb.artboardRect;
+                if (CENTER_ON_ARTBOARD) {{
+                    fitAndCenterOnArtboard(placed, placeRect, 24);
+                }} else {{
+                    placeRect = resizeArtboardTopLeft(targetAb, tplW, tplH);
+                    placeAtArtboardOffset(placed, placeRect, layoutOff.relL, layoutOff.relT);
+                }}
+            }}
+
+            if (DO_PRINT_COLOR) {{
+                var pc2 = makePrintColor(PRINT_R, PRINT_G, PRINT_B);
+                colRecPrint(placed, pc2);
+            }}
+
+            if (DO_SIMULATION) {{
+                try {{
+                    var simLayer = prodDoc.layers.getByName("Simulation");
+                    var sideName = "Back";
+                    if (PREFIX === "F") sideName = "Front";
+                    else if (PREFIX === "RS") sideName = "Right_Sleeve";
+                    else if (PREFIX === "LS") sideName = "Left_Sleeve";
+                    var simTarget = simLayer.layers.getByName("S_Placement_" + sideName);
+                    simLayer.visible = true;
+                    simTarget.visible = true;
+                    var simCopy = placed.duplicate(simTarget, ElementPlacement.PLACEATEND);
+                    simCopy.hidden = false;
+                    placeSimExactFromTemplate(simCopy, layoutOff, tplW, tplH, PREFIX, CATEGORY);
+                    if (DO_SIM_COLOR) {{
+                        var c = makePrintColor(SIM_R, SIM_G, SIM_B);
+                        colRecPrint(simCopy, c);
+                    }}
+                    simCopy.name = "";
                 }} catch(e) {{}}
             }}
-            if (!placed) return -4;
-            try {{ placed.name = GROUP_NAME; }} catch(e2) {{ return -4; }}
-        }}
-        try {{
-            if (placed.parent !== targetLayer) placed.moveToEnd(targetLayer);
-        }} catch(e) {{}}
-        ensureSinglePrintOnLayer(targetLayer, GROUP_NAME);
 
-        function slotRectFromSlot1(slot1Rect, w, h, gapX, gapY, columns, index1Based) {{
-            var idx = index1Based - 1;
-            var col = idx % columns;
-            var row = Math.floor(idx / columns);
-            var left = slot1Rect[0] + col * (w + gapX);
-            var top = slot1Rect[1] - row * (h + gapY);
-            return [left, top, left + w, top - h];
+            var finalB = placed.visibleBounds;
+            if (!LAYERS_ONLY && !itemIntersectsArtboard(placed, targetAb.artboardRect)) return -4;
+            return finalB[2] - finalB[0];
         }}
-
-        var targetAb = null;
-        var abIdx = -1;
-        for (var ai = 0; ai < prodDoc.artboards.length; ai++) {{
-            if (prodDoc.artboards[ai].name === ARTBOARD_NAME) {{
-                targetAb = prodDoc.artboards[ai];
-                abIdx = ai;
-                break;
-            }}
-        }}
-        if (!targetAb) {{
-            var abFallback = ARTBOARD_NAME.replace(/_\\d+$/, "") + "_1";
-            try {{ targetAb = prodDoc.artboards.getByName(abFallback); }} catch(e) {{}}
-        }}
-        if (!targetAb) return -5;
-
-        if (LAYERS_ONLY) {{
-            var boxSuffix = getSimBoxSuffix(CATEGORY, tplW, tplH);
-            var boxName = PREFIX + "_Box_" + boxSuffix;
-            var box = findNamedItem(targetLayer, boxName);
-            if (!box) {{
-                try {{ box = targetLayer.pageItems.getByName(boxName); }} catch(e) {{ box = null; }}
-            }}
-            if (!box) return -6;
-            var bb = box.visibleBounds;
-            var boxRect = [bb[0], bb[1], bb[2], bb[3]];
-            placeAtArtboardOffset(placed, boxRect, layoutOff.relL, layoutOff.relT);
-        }} else {{
-            var placeRect;
-            if (abIdx >= 0) prodDoc.artboards.setActiveArtboardIndex(abIdx);
-            placeRect = targetAb.artboardRect;
-            if (CENTER_ON_ARTBOARD) {{
-                fitAndCenterOnArtboard(placed, placeRect, 24);
-            }} else {{
-                placeRect = resizeArtboardTopLeft(targetAb, tplW, tplH);
-                placeAtArtboardOffset(placed, placeRect, layoutOff.relL, layoutOff.relT);
-            }}
-        }}
-
-        if (DO_PRINT_COLOR) {{
-            var pc2 = makePrintColor(PRINT_R, PRINT_G, PRINT_B);
-            colRecPrint(placed, pc2);
-        }}
-
-        if (DO_SIMULATION) {{
-            try {{
-                var simLayer = prodDoc.layers.getByName("Simulation");
-                var sideName = "Back";
-                if (PREFIX === "F") sideName = "Front";
-                else if (PREFIX === "RS") sideName = "Right_Sleeve";
-                else if (PREFIX === "LS") sideName = "Left_Sleeve";
-                var simTarget = simLayer.layers.getByName("S_Placement_" + sideName);
-                simLayer.visible = true;
-                simTarget.visible = true;
-                var simCopy = placed.duplicate(simTarget, ElementPlacement.PLACEATEND);
-                simCopy.hidden = false;
-                placeSimExactFromTemplate(simCopy, layoutOff, tplW, tplH, PREFIX, CATEGORY);
-                if (DO_SIM_COLOR) {{
-                    var c = makePrintColor(SIM_R, SIM_G, SIM_B);
-                    colRecPrint(simCopy, c);
-                }}
-                simCopy.name = "";
-            }} catch(e) {{}}
-        }}
-
-        var finalB = placed.visibleBounds;
-        return finalB[2] - finalB[0];
     }})();
     """
     try:
@@ -3046,28 +2995,24 @@ def place_variable_template_variant(
             except Exception:
                 pass
         activate_document(app, product_doc_name)
-        val = None
-        for attempt in range(3):
-            res = app.DoJavaScript(jsx)
-            if res is None or res == "":
-                print("   > Template placement: empty JSX result")
-                return 0.0
-            val = float(res)
-            if val >= 0 or val != -4.0:
-                break
-            time.sleep(0.4)
-        if val is None:
+        res = app.DoJavaScript(jsx)
+        if res is None or res == "":
+            print("   > Template placement: empty JSX result")
             return 0.0
+        val = float(res)
         if val < 0:
             err_map = {
                 -1: "product document not found",
                 -2: "no printable content on template artboard",
                 -3: f"print layer not found: {layer_name}",
-                -4: "paste from template failed",
+                -4: "artwork did not reach its target layer or artboard",
                 -5: f"artboard not found: {artboard_name}",
                 -6: f"placement box not found on {layer_name}",
                 -7: "template session lost — reopen Illustrator if this repeats",
+                -8: "image could not be inserted in template",
+                -9: "table field not found in template",
             }
+            print_log.warning("%s: %s", layer_name, err_map.get(int(val), val))
             print(f"   > Template placement failed: {err_map.get(int(val), val)}")
             return 0.0
         if print_hex:
@@ -3078,6 +3023,7 @@ def place_variable_template_variant(
             time.sleep(0.2)
         return val
     except Exception as e:
+        print_log.warning("%s: %s", layer_name, e)
         print(f"   > Template placement error: {e}")
         return 0.0
 
@@ -3248,15 +3194,18 @@ def place_and_simulate_print(
                 try {{
                     var doc = app.activeDocument;
                     var layer = doc.layers.getByName(layerName);
-                    var file = new File("{safe_path}");
-                    var placedItem = layer.placedItems.add();
+                    var file = new File(filePath);
+                    // embed() replaces the PlacedItem. Keep a stable parent
+                    // for subsequent positioning, measurement and simulation.
+                    var holder = layer.groupItems.add();
+                    holder.name = itemName;
+                    var placedItem = holder.placedItems.add();
                     placedItem.file = file;
-                    placedItem.name = itemName;
-                    try {{ placedItem.embed(); }} catch(e) {{}}
-                    return placedItem.width;
+                    placedItem.embed();
+                    return holder.width;
                 }} catch(e) {{ return 0; }}
             }}
-            placeRaster('{safe_path}', '{target_layer}', '{unique_name_print}');
+            placeRaster("{safe_path}", "{target_layer}", "{unique_name_print}");
             """
             raw_width = app.DoJavaScript(jsx_place_raster)
             initial_check_w = float(raw_width)
@@ -3267,6 +3216,7 @@ def place_and_simulate_print(
             imported_group.Name = unique_name_print
             initial_check_w = imported_group.Width
     except Exception as e:
+        print_log.warning("%s: %s", target_layer, e)
         print(f"Fatal Import Error: {e}")
         return 0
     if initial_check_w == 0: return 0
@@ -3558,12 +3508,16 @@ def stage_pdf(path, *, illustrator=None, validate=None):
             print(f"   > Could not remove temporary export files: {error}")
 
 
-def save_pdf(doc, path: str, *, app=None):
+def save_pdf(doc, path: str, *, app=None, print_pages=None):
     """Save and close a document owned by the current Illustrator job."""
     try:
         if app is None:
             app = doc.Application
-        with stage_pdf(path, illustrator=app) as staged_path:
+        def validate(pdf):
+            if print_pages:
+                validate_print_pages(pdf, print_pages)
+
+        with stage_pdf(path, illustrator=app, validate=validate) as staged_path:
             doc.Activate()
             doc_path = json.dumps(Path(str(doc.FullName)).as_posix())
             script = JSX_SAVE_PRESS_QUALITY_PDF + f'''

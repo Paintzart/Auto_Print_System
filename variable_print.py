@@ -9,6 +9,12 @@ import pythoncom
 from typing import Any, Dict, List, Optional
 
 from illustrator_ops import (
+    JSX_VARIABLE_PAGES,
+    IncompletePrintError,
+    expected_variable_counts,
+    parse_variable_pages,
+    read_variable_pages,
+    print_log,
     apply_text_overrides_in_layer,
     activate_document,
     clean_layout,
@@ -18,18 +24,12 @@ from illustrator_ops import (
     get_template_content_size,
     open_and_color_template,
     order_simulation_layers,
-    outline_text_in_layers,
-    outline_document_text,
     place_and_simulate_print,
     place_variable_template_variant,
-    refresh_template_side_colors,
     run_jsx,
     remove_variable_placement_boxes,
     cleanup_orphan_variable_print_artboards,
     cleanup_stray_print_on_simulation,
-    open_variable_template_session,
-    close_variable_template_session,
-    capture_template_text_snapshot,
     illustrator_purge,
     setup_variable_print_slots,
     update_size_label,
@@ -49,7 +49,7 @@ SIDE_DEFAULTS = {
 }
 # הדמיה משתנה: artboard לכל variant באותו קובץ AI
 VARIABLE_SIM_LAYERS_ONLY = False
-VARIABLE_PRINT_BUILD = "unified-main-v10-pristine-template"
+VARIABLE_PRINT_BUILD = "v11-verified-pages"
 VARIABLE_SLOT_RETRIES = 3
 
 
@@ -104,14 +104,14 @@ def normalize_variants(loc_data: Dict[str, Any]) -> List[Dict[str, Any]]:
     out = []
     for i, v in enumerate(variants):
         if not isinstance(v, dict):
-            continue
+            raise IncompletePrintError(f"נתונים חסרים בהדפס מספר {i + 1}")
         idx = v.get("index")
         if idx is None:
             idx = i + 1
         out.append({**v, "index": int(idx)})
     out.sort(key=lambda x: x["index"])
-    if not out:
-        raise ValueError("variable_print variants are empty after normalization")
+    if len({v["index"] for v in out}) != len(out):
+        raise IncompletePrintError("מספרי ההדפסים המשתנים כפולים")
     return out
 
 
@@ -191,35 +191,47 @@ def _resolve_variant_template_path(
     return shared, True
 
 
+def _download_variant_file(url, filename, label):
+    from main import download_image
+
+    for attempt in range(1, VARIABLE_SLOT_RETRIES + 1):
+        path = download_image(url, filename)
+        if path and os.path.isfile(path) and os.path.getsize(path):
+            if attempt > 1:
+                print_log.info("%s | ההורדה הושלמה בניסיון %s", label, attempt)
+            return path
+        print_log.warning("%s | ניסיון %s | הורדת קובץ המקור נכשלה", label, attempt)
+        if attempt < VARIABLE_SLOT_RETRIES:
+            time.sleep(attempt)
+    raise IncompletePrintError(f"הורדת קובץ ההדפס נכשלה – {label}")
+
+
 def download_variable_product_files(product: Dict[str, Any], order_prefix: str) -> None:
     from main import download_image
 
     for side in SIDE_KEYS:
         loc = product.get(side, {}) or {}
+        if loc.get("variable_print") and not is_variable_side(loc):
+            raise IncompletePrintError(f"חסרים הדפסים משתנים בצד {side}")
         if is_variable_side(loc):
             if is_template_side(loc) or loc.get("template_url"):
                 _download_template(loc, order_prefix, side)
             normalized = normalize_variants(loc)
             for v in normalized:
                 if v.get("file_url") and not v.get("file"):
-                    path = download_image(
-                        v["file_url"],
-                        f"{order_prefix}_var_{side}_{v['index']}",
+                    v["file"] = _download_variant_file(
+                        v["file_url"], f"{order_prefix}_var_{side}_{v['index']}", f"{side} {v['index']}"
                     )
-                    if path:
-                        v["file"] = path
                 image_overrides = v.get("image_overrides") or v.get("imageOverrides") or {}
                 if image_overrides:
                     image_files = v.get("image_files") or {}
                     for img_name, img_url in image_overrides.items():
                         if not img_url or image_files.get(img_name):
                             continue
-                        img_path = download_image(
-                            img_url,
-                            f"{order_prefix}_var_{side}_{v['index']}_{img_name}",
+                        image_files[str(img_name)] = _download_variant_file(
+                            img_url, f"{order_prefix}_var_{side}_{v['index']}_{img_name}",
+                            f"{side} {v['index']} {img_name}",
                         )
-                        if img_path:
-                            image_files[str(img_name)] = img_path
                     v["image_files"] = image_files
             loc["variants"] = normalized
             product[side] = loc
@@ -286,8 +298,7 @@ def prepare_template_image_files(
 
     for img_name, path in raw_files.items():
         if not path or not os.path.exists(path):
-            print(f"   > Skip image {img_name}: missing file")
-            continue
+            raise IncompletePrintError(f"הכנת התמונה נכשלה – {side} {v_idx} {img_name}")
         safe_name = str(img_name).replace(" ", "_")
         d = {
             "exists": True,
@@ -297,8 +308,7 @@ def prepare_template_image_files(
         }
         processed = vec_single(d, folder, API_ID, API_SECRET)
         if not processed or not os.path.exists(processed):
-            print(f"   > Skip image {img_name}: vectorization failed")
-            continue
+            raise IncompletePrintError(f"הכנת התמונה נכשלה – {side} {v_idx} {img_name}")
         key = str(img_name)
         prepared[key] = processed
         raster_flags[key] = bool(no_vec)
@@ -328,6 +338,51 @@ def _save_order_editable(app, doc, folder: str, order_id: str) -> Optional[str]:
     save_native_ai(doc, editable_path, app=app)
     print(f"   > Saved editable (live text): {editable_path}")
     return editable_path
+
+
+def _require_slot(app, side, slot, total, doc_name, **geometry):
+    for attempt in range(1, VARIABLE_SLOT_RETRIES + 1):
+        if ensure_variable_print_slot(app, side, slot, total, doc_name, **geometry):
+            return
+        if attempt < VARIABLE_SLOT_RETRIES:
+            print_log.warning("%s page %s: slot not ready, retry %s", side, slot, attempt + 1)
+            print(f"Retry {side} page {slot} ({attempt + 1}/{VARIABLE_SLOT_RETRIES})")
+            illustrator_purge(app)
+            time.sleep(0.35 * attempt)
+    layer, _ = variable_layer_and_artboard(side, slot)
+    raise IncompletePrintError(f"יצירת עמוד ההדפס נכשלה – {layer}")
+
+
+def _complete_side(app, doc, side, variants, place):
+    """Reconcile actual artwork with every requested row, even after reported success."""
+    names = {i: variable_layer_and_artboard(side, i)[0] for i in range(1, len(variants) + 1)}
+    pending = list(names)
+    for attempt in range(VARIABLE_SLOT_RETRIES):
+        if attempt:
+            print(f"   > Completing {side} pages: {pending}")
+            illustrator_purge(app)
+            time.sleep(0.4 * attempt)
+        failed = set()
+        for slot in pending:
+            try:
+                place(slot, variants[slot - 1], attempt)
+            except Exception as error:
+                print(f"   > {names[slot]}: {error}")
+                print_log.warning("%s | ניסיון %s | %s", names[slot], attempt + 1, error)
+                failed.add(slot)
+        doc.Activate()
+        pages = read_variable_pages(app.DoJavaScript(JSX_VARIABLE_PAGES + "\nvariablePages(app.activeDocument);"))
+        for slot in pending:
+            if attempt and slot not in failed and pages.get(names[slot]):
+                print_log.info("%s | הושלם בניסיון %s", names[slot], attempt + 1)
+        pending = [slot for slot, name in names.items() if slot in failed or not pages.get(name)]
+        for slot in pending:
+            if slot not in failed:
+                print_log.warning("%s | ניסיון %s | חסרה שכבה, גרפיקה או עמוד", names[slot], attempt + 1)
+        if not pending:
+            print_log.info("%s | אומתו %s הדפסים", side, len(names))
+            return
+    raise IncompletePrintError("לא ניתן להשלים את ההדפסים – " + ", ".join(names[i] for i in pending))
 
 
 def _process_template_variants(
@@ -429,192 +484,119 @@ def _process_template_variants(
         anchor_only=True,
     )
 
-    placed_count = 0
     side_cfg = VARIABLE_SIDE_BASE.get(side, {})
     prefix = side_cfg.get("prefix", loc.get("prefix") or SIDE_TO_PREFIX.get(side, "B"))
 
-    # Do not reuse the live Illustrator template between variants.  A variant
-    # may remove unused text frames, replace image placeholders, recolor items,
-    # or outline text.  Reusing that mutated document makes later variants
-    # inherit the first variant's contents.  An empty session name makes
-    # place_variable_template_variant open a pristine copy and close it after
-    # every placement.
-    template_session_name = ""
-    text_snapshot: dict = {}
-    print(f"   > [{side}] pristine template mode: reopen for every variant")
+    # Each row, including a retry, uses an unmodified template.
+    def place_row(slot_idx, variant, attempt):
+        v_idx = variant["index"]
+        layer_name, artboard_name = variable_layer_and_artboard(
+            side, slot_idx, layers_only=False
+        )
+        req = variant.get("req_color_hebrew") or side_req
+        sim_hex, print_hex = _resolve_variant_colors(variant, loc, h1)
+        if sim_hex is None and print_hex is None:
+            print(f"   > {side} variant {v_idx}: צבעוני — original colors (sim + print)")
+        text_overrides = normalize_text_overrides(
+            variant.get("text_overrides") or variant.get("textOverrides") or {}
+        )
+        image_files, image_raster_flags = prepare_template_image_files(
+            variant, loc, side, folder
+        )
+        template_path, is_shared = _resolve_variant_template_path(
+            loc, variant, order_prefix, side
+        )
+        print(f"   > {side} variant {v_idx} colors: sim={sim_hex} print={print_hex} (req={req or side_req})")
+        if image_files:
+            print(f"   > {side} variant {v_idx} images: {list(image_files.keys())}")
+        if text_overrides:
+            print(f"   > {side} variant {v_idx} text: {text_overrides}")
+        elif is_shared:
+            print(f"   > {side} variant {v_idx}: no text_overrides — template text unchanged")
+        if not is_shared and not text_overrides:
+            print(f"   > {side} variant {v_idx}: per-variant file as-is")
+        print(
+            f"   > {side} variant {v_idx} -> page {slot_idx} "
+            f"({layer_name} / {artboard_name}) text keys: {list(text_overrides.keys())}"
+        )
+        _require_slot(
+            app, side, slot_idx, len(variants), main_doc_name,
+            cell_w=cell_w, cell_h=cell_h, ab_w=page_w, ab_h=page_h,
+        )
+        w = place_variable_template_variant(
+            app,
+            template_path,
+            main_doc_name,
+            layer_name,
+            artboard_name,
+            prefix,
+            text_overrides=text_overrides,
+            image_files=image_files,
+            image_raster_flags=image_raster_flags,
+            outline_text=outline_text,
+            skip_simulation=True,
+            sim_hex=sim_hex,
+            print_hex=print_hex,
+            product_doc=doc,
+            category=category,
+            shared_template=is_shared,
+            slot_id=slot_idx,
+            layers_only=False,
+            total_slots=len(variants),
+            grid_cols=grid_cols,
+            center_on_artboard=True,
+        )
+        if not w > 0:
+            raise IncompletePrintError(f"הצבת ההדפס נכשלה – {layer_name}")
+        print(f"   > {side} variant {v_idx}: print on {artboard_name}")
+        if slot_idx % 10 == 0:
+            illustrator_purge(app)
 
-    try:
-        for vi, variant in enumerate(variants):
-            v_idx = variant["index"]
-            slot_idx = vi + 1
-            layer_name, artboard_name = variable_layer_and_artboard(
-                side, slot_idx, layers_only=False
-            )
-            req = variant.get("req_color_hebrew") or side_req
-            sim_hex, print_hex = _resolve_variant_colors(variant, loc, h1)
-            if sim_hex is None and print_hex is None:
-                print(f"   > {side} variant {v_idx}: צבעוני — original colors (sim + print)")
-            text_overrides = normalize_text_overrides(
-                variant.get("text_overrides") or variant.get("textOverrides") or {}
-            )
-            image_files, image_raster_flags = prepare_template_image_files(
-                variant, loc, side, folder
-            )
-            template_path, is_shared = _resolve_variant_template_path(
-                loc, variant, order_prefix, side
-            )
-            print(f"   > {side} variant {v_idx} colors: sim={sim_hex} print={print_hex} (req={req or side_req})")
-            if image_files:
-                print(f"   > {side} variant {v_idx} images: {list(image_files.keys())}")
-            if text_overrides:
-                print(f"   > {side} variant {v_idx} text: {text_overrides}")
-            elif is_shared:
-                print(f"   > {side} variant {v_idx}: no text_overrides — template text unchanged")
-            if not is_shared and not text_overrides:
-                print(f"   > {side} variant {v_idx}: per-variant file as-is")
-            print(
-                f"   > {side} variant {v_idx} -> page {slot_idx} "
-                f"({layer_name} / {artboard_name}) text keys: {list(text_overrides.keys())}"
-            )
-            slot_ready = False
-            for slot_attempt in range(1, VARIABLE_SLOT_RETRIES + 1):
-                slot_ready = ensure_variable_print_slot(
-                    app,
-                    side,
-                    slot_idx,
-                    len(variants),
-                    main_doc_name,
-                    False,
-                    cell_w,
-                    cell_h,
-                    page_w,
-                    page_h,
-                    True,
-                )
-                if slot_ready:
-                    break
-                print(
-                    f"   > Retry {side} variant {v_idx}: slot {slot_idx} "
-                    f"({slot_attempt}/{VARIABLE_SLOT_RETRIES})"
-                )
-                illustrator_purge(app)
-                time.sleep(0.35)
-            if not slot_ready:
-                print(f"   > Skip {side} variant {v_idx}: slot {slot_idx} not ready")
-                continue
-            w = place_variable_template_variant(
-                app,
-                template_path,
-                main_doc_name,
-                layer_name,
-                artboard_name,
-                prefix,
-                text_overrides=text_overrides,
-                image_files=image_files,
-                image_raster_flags=image_raster_flags,
-                outline_text=outline_text,
-                skip_simulation=True,
-                sim_hex=sim_hex,
-                print_hex=print_hex,
-                product_doc=doc,
-                category=category,
-                shared_template=is_shared,
-                slot_id=slot_idx,
-                layers_only=False,
-                total_slots=len(variants),
-                grid_cols=grid_cols,
-                center_on_artboard=True,
-                template_doc_name=template_session_name,
-                keep_template_open=bool(template_session_name),
-                text_snapshot=text_snapshot if template_session_name else None,
-            )
-            if w <= 0:
-                illustrator_purge(app)
-                w = place_variable_template_variant(
-                    app,
-                    template_path,
-                    main_doc_name,
-                    layer_name,
-                    artboard_name,
-                    prefix,
-                    text_overrides=text_overrides,
-                    image_files=image_files,
-                    image_raster_flags=image_raster_flags,
-                    outline_text=outline_text,
-                    skip_simulation=True,
-                    sim_hex=sim_hex,
-                    print_hex=print_hex,
-                    product_doc=doc,
-                    category=category,
-                    shared_template=is_shared,
-                    slot_id=slot_idx,
-                    layers_only=False,
-                    total_slots=len(variants),
-                    grid_cols=grid_cols,
-                    center_on_artboard=True,
-                    template_doc_name=template_session_name,
-                    keep_template_open=bool(template_session_name),
-                    text_snapshot=text_snapshot if template_session_name else None,
-                )
-            if w <= 0:
-                print(f"   > Skip {side} variant {v_idx}: template placement failed")
-                continue
-            placed_count += 1
-            print(f"   > {side} variant {v_idx}: print on {artboard_name}")
-            if placed_count % 10 == 0:
-                illustrator_purge(app)
+    _complete_side(app, doc, side, variants, place_row)
 
-        if variants:
-            v0 = variants[0]
-            v_idx = v0["index"]
-            sim_hex, _print_hex = _resolve_variant_colors(v0, loc, h1)
-            text_overrides = normalize_text_overrides(
-                v0.get("text_overrides") or v0.get("textOverrides") or {}
-            )
-            image_files, image_raster_flags = prepare_template_image_files(
-                v0, loc, side, folder
-            )
-            template_path, is_shared = _resolve_variant_template_path(
-                loc, v0, order_prefix, side
-            )
-            w_sim = place_variable_template_variant(
-                app,
-                template_path,
-                main_doc_name,
-                side_cfg.get("layer", "Print_Back") + "_1",
-                side_cfg.get("layer", "Print_Back") + "_1",
-                prefix,
-                text_overrides=text_overrides,
-                image_files=image_files,
-                image_raster_flags=image_raster_flags,
-                outline_text=outline_text,
-                skip_simulation=False,
-                sim_hex=sim_hex,
-                print_hex=None,
-                product_doc=doc,
-                category=category,
-                shared_template=is_shared,
-                sim_only=True,
-                template_doc_name=template_session_name,
-                keep_template_open=bool(template_session_name),
-                text_snapshot=text_snapshot if template_session_name else None,
-            )
-            if w_sim > 0 and label:
-                update_size_label(doc, app, label, w_sim, heb)
-                print(f"   > {side} variant {v_idx}: simulation on shirt (sim={sim_hex})")
-            elif w_sim <= 0:
-                print(f"   > {side} variant {v_idx}: simulation placement failed")
-
-    finally:
-        if template_session_name:
-            close_variable_template_session(app, template_session_name)
+    v0 = variants[0]
+    v_idx = v0["index"]
+    sim_hex, _print_hex = _resolve_variant_colors(v0, loc, h1)
+    text_overrides = normalize_text_overrides(
+        v0.get("text_overrides") or v0.get("textOverrides") or {}
+    )
+    image_files, image_raster_flags = prepare_template_image_files(
+        v0, loc, side, folder
+    )
+    template_path, is_shared = _resolve_variant_template_path(
+        loc, v0, order_prefix, side
+    )
+    w_sim = place_variable_template_variant(
+        app,
+        template_path,
+        main_doc_name,
+        side_cfg.get("layer", "Print_Back") + "_1",
+        side_cfg.get("layer", "Print_Back") + "_1",
+        prefix,
+        text_overrides=text_overrides,
+        image_files=image_files,
+        image_raster_flags=image_raster_flags,
+        outline_text=outline_text,
+        skip_simulation=False,
+        sim_hex=sim_hex,
+        print_hex=None,
+        product_doc=doc,
+        category=category,
+        shared_template=is_shared,
+        sim_only=True,
+    )
+    if w_sim > 0 and label:
+        update_size_label(doc, app, label, w_sim, heb)
+        print(f"   > {side} variant {v_idx}: simulation on shirt (sim={sim_hex})")
+    elif w_sim <= 0:
+        raise IncompletePrintError(f"הצבת ההדמיה נכשלה – {side}")
 
     for pfx in ("B", "F"):
         cleanup_stray_print_on_simulation(app, pfx, main_doc_name)
     cleanup_orphan_variable_print_artboards(app, side, main_doc_name)
     remove_variable_placement_boxes(app, side, len(variants), main_doc_name)
     print(
-        f"   > [{side}] done: {placed_count}/{len(variants)} print pages, "
+        f"   > [{side}] done: {len(variants)} verified print pages, "
         f"sim on shirt, boxes removed"
     )
 
@@ -645,7 +627,7 @@ def process_variable_product_to_temp(
         print(f"\n>> [Variable] Processing Product 1: {prod}")
         t_path = TEMPLATES.get(prod)
         if not t_path or not os.path.exists(t_path):
-            return None
+            raise IncompletePrintError("לא נמצאה תבנית המוצר")
 
         variable_sides = [s for s in SIDE_KEYS if is_variable_side(order.get(s, {}))]
         if not variable_sides:
@@ -676,11 +658,10 @@ def process_variable_product_to_temp(
             if not side_is_active(loc):
                 continue
             if not loc.get("file") or not os.path.exists(loc["file"]):
-                print(f"   > Skip {side}: missing file")
-                continue
+                raise IncompletePrintError(f"קובץ ההדפס חסר – {side}")
             svg = vec_single(loc, folder, __import__("main", fromlist=["API_ID"]).API_ID, __import__("main", fromlist=["API_SECRET"]).API_SECRET)
             if not svg:
-                continue
+                raise IncompletePrintError(f"הכנת קובץ ההדפס נכשלה – {side}")
             prefix = loc.get("prefix") or SIDE_TO_PREFIX.get(side, "F")
             is_r = loc.get("no_vectorization", False)
             sim_hex, print_hex = resolve_sim_and_print_colors(
@@ -692,7 +673,9 @@ def process_variable_product_to_temp(
             )
             label = loc.get("label") or SIDE_DEFAULTS.get(side, {}).get("label", "")
             heb = loc.get("heb") or SIDE_DEFAULTS.get(side, {}).get("heb", "")
-            if w > 0 and label:
+            if not w > 0:
+                raise IncompletePrintError(f"הצבת ההדפס נכשלה – {side}")
+            if label:
                 update_size_label(doc, app, label, w, heb)
 
         for side in variable_sides:
@@ -711,50 +694,47 @@ def process_variable_product_to_temp(
             side_req = loc.get("req_color_hebrew")
             cat = loc.get("category", "A4")
 
-            for vi, variant in enumerate(variants):
+            def place_image(slot_idx, variant, attempt):
                 v_idx = variant["index"]
-                slot_idx = vi + 1
                 svg = vectorize_variant(variant, side, folder, loc)
                 if not svg:
-                    print(f"   > Skip {side} variant {v_idx}: vectorization failed")
-                    continue
+                    raise IncompletePrintError(f"הכנת קובץ ההדפס נכשלה – {side} {v_idx}")
                 layer_name, artboard_name = variable_layer_and_artboard(
                     side, slot_idx, layers_only=VARIABLE_SIM_LAYERS_ONLY
                 )
                 req = variant.get("req_color_hebrew") or side_req
                 is_r = variant.get("no_vectorization", loc.get("no_vectorization", False))
                 sim_hex, print_hex = resolve_sim_and_print_colors(req or "", h1)
-                if not ensure_variable_print_slot(
-                    app,
-                    side,
-                    slot_idx,
-                    len(variants),
-                    doc.Name,
-                    VARIABLE_SIM_LAYERS_ONLY,
-                ):
-                    print(f"   > Skip {side} variant {v_idx}: slot {slot_idx} not ready")
-                    continue
-                with_sim = vi == 0
+                _require_slot(app, side, slot_idx, len(variants), doc.Name,
+                              layers_only=VARIABLE_SIM_LAYERS_ONLY)
+                with_sim = slot_idx == 1
+                if attempt:
+                    # Discard only this failed import. Leave its size guides intact.
+                    doc.Activate()
+                    app.DoJavaScript(f"""
+                    (function() {{
+                        var layer = app.activeDocument.layers.getByName("{layer_name}");
+                        for (var i = layer.pageItems.length - 1; i >= 0; i--) {{
+                            var item = layer.pageItems[i];
+                            if (!/_Box_/.test(item.name)) item.remove();
+                        }}
+                    }})();
+                    """)
                 w = place_and_simulate_print(
-                    doc,
-                    app,
-                    svg,
-                    prefix,
-                    cat,
-                    print_hex,
-                    sim_hex,
-                    is_r,
-                    layer_name=layer_name,
-                    artboard_name=artboard_name,
-                    skip_simulation=not with_sim,
-                    should_update_size_label=False,
+                    doc, app, svg, prefix, cat, print_hex, sim_hex, is_r,
+                    layer_name=layer_name, artboard_name=artboard_name,
+                    skip_simulation=not with_sim, should_update_size_label=False,
                 )
-                if w > 0 and with_sim and label:
+                if not w > 0:
+                    raise IncompletePrintError(f"הצבת ההדפס נכשלה – {layer_name}")
+                if with_sim and label:
                     update_size_label(doc, app, label, w, heb)
                 overrides = variant.get("text_overrides") or variant.get("textOverrides") or {}
                 if overrides:
                     apply_text_overrides_in_layer(app, layer_name, overrides)
                 print(f"   > {side} variant {v_idx}: placed on {layer_name} (sim={with_sim})")
+
+            _complete_side(app, doc, side, variants, place_image)
 
         rs_active = side_is_active(order.get("right_sleeve", {})) or "right_sleeve" in variable_sides
         ls_active = side_is_active(order.get("left_sleeve", {})) or "left_sleeve" in variable_sides
@@ -777,12 +757,17 @@ def process_variable_product_to_temp(
             apply_sidebar_to_open_document(app, doc.Name, order_data)
 
         order_simulation_layers(app)
+        doc.Activate()
+        pages = parse_variable_pages(
+            app.DoJavaScript(JSX_VARIABLE_PAGES + "\nvariablePages(app.activeDocument);"),
+            expected_variable_counts(order),
+        )
         _save_order_editable(app, doc, folder, order_id or "")
         # הדמיה משתנה: שומרים טקסט חי + גופן/גודל מהתבנית (בלי outline)
 
         out_path = os.path.join(TEMP_AI_DIR, "temp_0.pdf")
         product_doc, doc = doc, None
-        save_pdf(product_doc, out_path, app=app)
+        save_pdf(product_doc, out_path, app=app, print_pages=pages)
         time.sleep(0.5)
         print(f"   > Saved variable product: {out_path}")
         return out_path
@@ -796,6 +781,6 @@ def process_variable_product_to_temp(
                 doc.Close(2)
             except Exception:
                 pass
-        return None
+        raise
     finally:
         pythoncom.CoUninitialize()

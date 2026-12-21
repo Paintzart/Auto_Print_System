@@ -14,6 +14,7 @@ config.json
 current_job.json
 vector_cache.json
 script_log.txt
+/logs/
 morning-check.txt
 /בדיקת בוקר/
 temp_downloads/
